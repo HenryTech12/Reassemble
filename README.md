@@ -54,6 +54,26 @@ reassemble finetune corrections.json                 # learn from editor correct
 reassemble mat                                       # printable capture mat PDF
 ```
 
+## Live demo (Render)
+
+* **Web app:** https://reassemble-web.onrender.com (press "Try" on a sample)
+* **API:** https://reassemble-api.onrender.com (redirects to the interactive OpenAPI docs)
+
+Both run on Render's **free plan**. The first request after about 15 minutes of inactivity
+can take around a minute, because free services sleep and the API also has to wake up.
+The hosted API is built **without PyTorch** to fit the free plan's 512 MB (measured peak
+about 230 MB), so it uses the handcrafted matcher; everything works, just without the
+CNN's accuracy boost. To enable the CNN, move the API to an instance with at least 1 GB
+of RAM and set the Docker build argument `INSTALL_TORCH=1`. Jobs live in memory, so they
+disappear when the free instance sleeps or redeploys.
+
+Deployment setup: `reassemble-api` is a Docker service from `Dockerfile.api`.
+`reassemble-web` is a Node service with build command
+`cd web && npm ci && npm run build && cp -r .next/static .next/standalone/.next/static`,
+start command `cd web && HOSTNAME=0.0.0.0 node .next/standalone/server.js`, and the
+environment variable `NEXT_PUBLIC_API_URL=https://reassemble-api.onrender.com`. Both
+auto-deploy from the branch on every push.
+
 ## Architecture
 
 ```mermaid

@@ -210,6 +210,13 @@ class SampleRequest(BaseModel):
     ocr: bool = False
 
 
+@app.get("/", include_in_schema=False)
+def root():
+    """The API has no UI of its own: send visitors to the interactive docs."""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse("/docs")
+
+
 @app.get("/api/health")
 def health() -> dict:
     return {"ok": True, "jobs": len(JOBS)}
