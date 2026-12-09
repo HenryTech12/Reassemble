@@ -1,6 +1,10 @@
 services:
   api:
-    build: { context: ., dockerfile: Dockerfile.api }
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      args:
+        INSTALL_TORCH: "1"   # learned CNN matcher; set "0" on machines with < 1 GB RAM
     ports: ["8000:8000"]
   web:
     build:

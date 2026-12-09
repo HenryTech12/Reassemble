@@ -1,16 +1,24 @@
 # Reassemble API: FastAPI + core engine (CPU only)
+#
+# INSTALL_TORCH=1 adds PyTorch for the learned CNN matcher (needs ~1 GB RAM at runtime).
+# Without it the API uses the handcrafted matcher, which fits small instances such as
+# Render's free plan (512 MB).
 FROM python:3.12-slim
+ARG INSTALL_TORCH=0
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+    && if [ "$INSTALL_TORCH" = "1" ]; then \
+         pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; fi
 COPY pyproject.toml README.md ./
 COPY reassemble ./reassemble
 COPY api ./api
 COPY models ./models
 COPY assets ./assets
 RUN pip install --no-cache-dir -e . && python -m reassemble.cli synth --out samples
+ENV PORT=8000
 EXPOSE 8000
-CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Hosting platforms (Render, Railway, ...) tell the app which port to use via $PORT.
+CMD ["sh", "-c", "uvicorn api.main:app --host 0.0.0.0 --port ${PORT}"]
