@@ -151,14 +151,47 @@ def _finish(job: Job) -> None:
     broadcast_threadsafe(job, {"type": "state", "state": job.public()})
 
 
+class UserFacingError(Exception):
+    """An error whose message is written for the person using the app."""
+
+
+def _capture_photo(job: Job, path: Path) -> None:
+    """Segment an uploaded photo/scan into piece images (capture pipeline)."""
+    import cv2
+    from reassemble.capture.pipeline import capture
+
+    _emit(job, {"stage": "segmenting photo"})
+    img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise UserFacingError("Could not read the uploaded image. Please upload a JPG or PNG.")
+    # very large phone photos: cap the long side so segmentation stays fast and in memory
+    h, w = img.shape[:2]
+    if max(h, w) > 4000:
+        f = 4000 / max(h, w)
+        img = cv2.resize(img, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA)
+    pieces, rep = capture(img)
+    for p in pieces:
+        save_rgba(job.folder / "pieces" / f"{p.id}.png", p.image)
+    job.extra["capture"] = {"pieces": rep.n_pieces, "markers": rep.markers_found,
+                            "rectified": rep.rectified, "notes": rep.notes}
+    _emit(job, {"stage": f"found {rep.n_pieces} pieces"
+                         + (" (perspective corrected with the mat)" if rep.rectified else "")})
+
+
 def run_solve(job: Job, opts: SolveOptions) -> None:
     try:
         job.status = "running"
         _emit(job, {"stage": "loading"})
+        photo = job.folder / "photo.img"
+        if photo.exists():
+            _capture_photo(job, photo)
         pieces, truth = load_case(job.folder)
         job.truth = truth
-        if not pieces:
-            raise ValueError("no pieces found")
+        if len(pieces) < 2:
+            raise UserFacingError(
+                f"Found {len(pieces)} piece(s), so there is nothing to reassemble. Upload several "
+                "piece images, or one photo of the pieces laid out side by side, not touching, on a "
+                "dark background (ideally the printable capture mat).")
         kind = (truth or {}).get("kind")
         job.shape = {"crosscut": "grid", "torn": "torn"}.get(kind) or detect_shape(pieces)
         if job.shape != "strip":
@@ -174,13 +207,20 @@ def run_solve(job: Job, opts: SolveOptions) -> None:
         _emit(job, {"stage": "features", "n": len(pieces)})
         job.prep = prepare(pieces)
         job.pieces = {p.id: p for p in job.prep.pieces}
-        rec = solve_mixed(job.prep, opts, progress=lambda e: _emit(job, e))
+        # Uploads are one document unless the user said the pile may be mixed: the
+        # clustering can over-segment captured strips, and most people upload one page.
+        mixed = job.extra.get("mixed", True) or (truth or {}).get("kind") == "mixed"
+        labels = None if mixed else [0] * len(job.prep.ids)
+        rec = solve_mixed(job.prep, opts, progress=lambda e: _emit(job, e), labels=labels)
         job.documents = rec.documents or [dict(rec.to_dict(), doc=0, pieces=job.prep.ids)]
         job.labels = rec.extra.get("labels", {})
         job.extra["scorer"] = (job.documents[0].get("extra") or {}).get("scorer")
         _finish(job)
+    except UserFacingError as e:
+        job.status, job.error = "error", str(e)
+        broadcast_threadsafe(job, {"type": "state", "state": job.public()})
     except Exception as e:  # surface errors to the UI instead of dying silently
-        job.status, job.error = "error", f"{type(e).__name__}: {e}"
+        job.status, job.error = "error", f"Something went wrong on the server ({type(e).__name__}: {e})."
         broadcast_threadsafe(job, {"type": "state", "state": job.public()})
 
 
@@ -257,21 +297,18 @@ def create_from_sample(req: SampleRequest) -> dict:
 
 @app.post("/api/jobs")
 async def create_from_upload(files: list[UploadFile] = File(...), mode: str = Form("pieces"),
-                             scorer: str = Form("auto")) -> dict:
+                             scorer: str = Form("auto"), mixed: bool = Form(False)) -> dict:
     """Upload piece images (``mode=pieces``) or one photo/scan to segment (``mode=photo``)."""
     jid = uuid.uuid4().hex[:10]
     folder = RUNS / jid
     (folder / "pieces").mkdir(parents=True)
-    if mode == "photo":
-        import cv2
-        from reassemble.capture.pipeline import capture
+    # One image can't be "reassembled" on its own: a single upload is always treated as a
+    # photo/scan of several pieces, whichever mode was selected.
+    if mode == "photo" or len(files) == 1:
         data = await files[0].read()
-        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            raise HTTPException(400, "could not decode image")
-        pieces, rep = capture(img)
-        for p in pieces:
-            save_rgba(folder / "pieces" / f"{p.id}.png", p.image)
+        if Image.open(io.BytesIO(data)) is None:
+            raise HTTPException(400, "could not read the image")
+        (folder / "photo.img").write_bytes(data)  # segmented in the job thread (slow on big photos)
     else:
         for i, f in enumerate(files):
             data = await f.read()
@@ -282,6 +319,7 @@ async def create_from_upload(files: list[UploadFile] = File(...), mode: str = Fo
             stem = Path(f.filename or f"piece{i}").stem.replace("/", "_")
             im.save(folder / "pieces" / f"{stem}.png")
     job = Job(id=jid, folder=folder)
+    job.extra["mixed"] = mixed
     start(job, SolveOptions(scorer=scorer))
     return {"id": jid}
 

@@ -201,7 +201,12 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
 
       {state.status !== "done" && (
         <div className="panel p-4 font-mono text-sm">
-          {state.status === "error" ? <span className="text-lab-bad">{state.error}</span> : (
+          {state.status === "error" ? (
+            <div className="space-y-3 font-sans">
+              <div className="text-lab-bad">{state.error}</div>
+              <a className="btn inline-block" href="/">← Try another upload</a>
+            </div>
+          ) : (
             <>
               <div className="label mb-2">solver log</div>
               {state.progress.map((p, i) => <div key={i} className="text-lab-dim">[{p.t.toFixed(1)}s] {p.stage}</div>)}
@@ -217,7 +222,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
             {state.documents.length > 1 && (
               <div className="flex gap-1 flex-wrap">
                 {state.documents.map((d, i) => (
-                  <button key={i} onClick={() => { setTab(i); setOcr(null); }} className={`btn ${i === tab ? "border-lab-accent text-white" : ""}`}>
+                  <button key={i} onClick={() => { setTab(i); setOcr(null); }} className={`btn ${i === tab ? "btn-on" : ""}`}>
                     Document {i + 1} <span className="text-lab-dim">({d.pieces.length})</span>
                   </button>
                 ))}

@@ -85,3 +85,33 @@ def test_upload_pieces(client, tmp_path):
     jid = client.post("/api/jobs", files=files, data={"mode": "pieces", "scorer": "handcrafted"}).json()["id"]
     s = wait(client, jid)
     assert s["status"] == "done" and len(s["pieces"]) == 6
+
+
+def test_single_photo_upload_is_segmented_whatever_the_mode(client):
+    """Regression: one phone photo uploaded in 'Piece images' mode used to fail with a
+    TypeError; it must be segmented as a photo of pieces and solved as one document."""
+    import io
+    from PIL import Image
+    from reassemble.synth.photo import compose_photo
+    import cv2
+    page, _ = render_page("memo", 5)
+    pcs, _ = strip_shred(page, 12, seed=5)
+    photo, _ = compose_photo(pcs, seed=5)
+    ok, jpg = cv2.imencode(".jpg", photo)
+    jid = client.post("/api/jobs", files=[("files", ("IMG_0001.jpg", jpg.tobytes(), "image/jpeg"))],
+                      data={"mode": "pieces", "scorer": "handcrafted"}).json()["id"]
+    s = wait(client, jid, timeout=120)
+    assert s["status"] == "done", s["error"]
+    assert len(s["pieces"]) == 12 and len(s["documents"]) == 1
+    assert any("found 12 pieces" in p["stage"] for p in s["progress"])
+
+
+def test_unusable_photo_gives_a_readable_error(client):
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 600), (240, 240, 240)).save(buf, "JPEG")
+    jid = client.post("/api/jobs", files=[("files", ("blank.jpg", buf.getvalue(), "image/jpeg"))],
+                      data={"mode": "photo"}).json()["id"]
+    s = wait(client, jid)
+    assert s["status"] == "error" and "nothing to reassemble" in s["error"]
