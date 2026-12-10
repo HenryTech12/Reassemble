@@ -2,19 +2,115 @@
 @tailwind components;
 @tailwind utilities;
 
-html, body { background: #0b0e13; color: #d7dee9; }
+/*
+ * "Restoration workstation" look: grey application chrome around pale, cool-blue paper,
+ * small near-black status dialogs with bevelled frames, a red scan bar.
+ */
+:root {
+  --room: #0a0b0d;          /* the dark room around the monitors */
+  --chrome: #3a3f46;        /* application chrome */
+  --chrome-hi: #5a6069;
+  --chrome-lo: #202328;
+  --bar: #7d848d;           /* sidebar buttons */
+  --bar-hi: #9ba2ab;
+  --paper: #dfe7ee;         /* cool blue-white paper */
+  --paper-ink: #1d2733;
+  --dlg: #141519;           /* dialog body */
+  --dlg-frame: #a4aab2;
+  --scan: #c0262c;          /* scan bar */
+  --fill: #8e1b1e;          /* progress fill */
+  --text: #e6eaef;
+  --dim: #9aa3ad;
+}
+
+html, body { background: var(--room); color: var(--text); }
 body {
-  background-image:
-    linear-gradient(rgba(56,189,248,0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(56,189,248,0.035) 1px, transparent 1px);
-  background-size: 32px 32px;
+  font-family: Tahoma, Verdana, "DejaVu Sans", "Segoe UI", sans-serif;
+  /* faint monitor glow so the page doesn't look flat black */
+  background-image: radial-gradient(ellipse at 50% 0%, rgba(120, 140, 160, 0.10), transparent 60%);
 }
-/* in the components layer so utility classes (e.g. a selected button's border) win */
+
 @layer components {
-.panel { @apply bg-lab-panel border border-lab-line rounded-lg; }
-.btn { @apply px-3 py-1.5 rounded-md border border-lab-line bg-[#18202c] text-sm hover:border-lab-accent hover:text-white transition disabled:opacity-40 disabled:cursor-not-allowed; }
-.btn-primary { @apply bg-sky-600/90 border-sky-500 text-white hover:bg-sky-500; }
-.chip { @apply text-[11px] uppercase tracking-wider px-2 py-0.5 rounded border border-lab-line text-lab-dim; }
-.label { @apply text-[11px] uppercase tracking-widest text-lab-dim; }
-.btn-on { @apply bg-sky-600/25 border-lab-accent text-white; }
+  /* --- application window ------------------------------------------------ */
+  .win {
+    background: var(--chrome);
+    border: 1px solid #0d0e10;
+    box-shadow: inset 1px 1px 0 var(--chrome-hi), inset -1px -1px 0 var(--chrome-lo), 0 6px 24px rgba(0, 0, 0, .55);
+  }
+  .win-title {
+    @apply flex items-center gap-2 px-1.5 select-none;
+    height: 22px;
+    background: linear-gradient(#4b515a, #2c3036);
+    border-bottom: 1px solid #15171a;
+    font-size: 12px; font-weight: 700; color: #e9edf2; letter-spacing: .01em;
+  }
+  .win-body { @apply p-2; }
+  .tb-btn {
+    width: 16px; height: 13px; display: inline-grid; place-items: center;
+    background: linear-gradient(#7b828b, #545a62);
+    border: 1px solid #1a1c20; box-shadow: inset 1px 1px 0 #9aa1aa;
+  }
+  .x-box {
+    width: 16px; height: 14px; display: inline-grid; place-items: center;
+    border: 1px solid #c9ced4; color: #e3e7ec; font-size: 10px; line-height: 1;
+  }
+
+  /* --- status dialog ("EXTRACTING SECTIONS...") ---------------------------- */
+  .dlg {
+    background: var(--dlg);
+    border: 3px solid var(--dlg-frame);
+    border-right-color: #6b7179; border-bottom-color: #6b7179;
+    box-shadow: 0 0 0 1px #1b1c20, 0 10px 30px rgba(0, 0, 0, .6);
+    width: min(560px, 92%);
+  }
+  .dlg .win-title { background: linear-gradient(#5d636b, #3a3e45); height: 24px; font-size: 12.5px; }
+  .dlg-text {
+    font-family: Arial, "Liberation Sans", Helvetica, sans-serif;
+    @apply uppercase px-3 pt-2 pb-1;
+    font-size: clamp(14px, 1.9vw, 21px); color: #e8ebef; letter-spacing: .01em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dlg-row { @apply flex items-center gap-2 px-3 pb-3; }
+  .dlg-track { flex: 1; height: 16px; background: #55595f; border: 1px solid #2a2c30; position: relative; overflow: hidden; }
+  .dlg-fill { position: absolute; inset: 0 auto 0 0; background: linear-gradient(#a4262a, #7a1518); transition: width .25s linear; }
+  .dlg-cancel {
+    @apply px-3 text-[11px] uppercase tracking-wide;
+    height: 18px; background: #9da2a8; color: #c9ccd0; border: 1px solid #6d7177;
+    font-family: Arial, "Liberation Sans", sans-serif;
+  }
+  .dlg-cancel:not(:disabled) { color: #1d1f22; cursor: pointer; }
+
+  /* --- sidebar bar buttons ----------------------------------------------- */
+  .bar-btn {
+    @apply block w-full text-left px-2 truncate;
+    height: 22px; font-size: 11.5px; color: #15181c; font-weight: 600;
+    background: linear-gradient(var(--bar-hi), var(--bar));
+    border: 1px solid #2a2d32; box-shadow: inset 1px 1px 0 #b9c0c8;
+  }
+  .bar-btn:hover:not(:disabled) { background: linear-gradient(#b2b9c1, #8d949d); }
+  .bar-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .bar-btn.on { background: linear-gradient(#c9372f, #8e1b1e); color: #fff; box-shadow: inset 1px 1px 0 #e46c64; }
+
+  /* --- panes, fields ------------------------------------------------------ */
+  .pane { background: var(--paper); color: var(--paper-ink); border: 1px solid #0f1113; box-shadow: inset 0 0 0 1px #9aa6b2; }
+  .sunken { background: #2a2e34; border: 1px solid #16181b; box-shadow: inset 1px 1px 0 #15171a, inset -1px -1px 0 #4a5058; }
+  .field { @apply flex justify-between gap-2 px-2 py-1; font-size: 11.5px; }
+  .field + .field { border-top: 1px solid #23262b; }
+  .field b { color: #fff; font-family: "DejaVu Sans Mono", ui-monospace, monospace; font-weight: 600; }
+  .caption { font-size: 10.5px; text-transform: uppercase; letter-spacing: .12em; color: var(--dim); }
+
+  /* legacy helpers still used by smaller widgets */
+  .btn { @apply px-3 py-1 text-sm; background: linear-gradient(var(--bar-hi), var(--bar)); color: #15181c; border: 1px solid #2a2d32; }
+  .btn:disabled { opacity: .45; }
+  .btn-on { background: linear-gradient(#c9372f, #8e1b1e); color: #fff; }
+  .chip { @apply text-[10.5px] uppercase tracking-wider px-1.5 py-0.5; border: 1px solid #555b63; color: var(--dim); }
+  .label { @apply text-[10.5px] uppercase tracking-widest; color: var(--dim); }
+  .panel { background: var(--chrome); border: 1px solid #0d0e10; }
 }
+
+/* paper tint: scans look cool blue-white like the clip */
+.scan-tint { filter: grayscale(1) sepia(.35) hue-rotate(170deg) saturate(1.7) contrast(1.35) brightness(1.02); }
+.silhouette { filter: brightness(0); }
+
+@keyframes blink { 50% { opacity: .25; } }
+.blink { animation: blink 1s steps(1) infinite; }

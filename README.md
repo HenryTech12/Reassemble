@@ -463,6 +463,14 @@ make api    # FastAPI on :8000   (OpenAPI docs at /docs)
 make web    # Next.js on :3000   (set NEXT_PUBLIC_API_URL if the API is elsewhere)
 ```
 
+The interface is styled as a document-restoration workstation. While the server works,
+a red scan bar sweeps across your actual strips ("EXTRACTING SECTIONS…"). When the solver
+answers, the pieces turn into silhouettes and slide into the order it found ("SEARCHING FOR
+MATCHES…"). Then the editor opens. The pacing is theatrical, but the dialog shows the
+server's real stage, and the final positions are the real solution.
+
+![scanning](assets/screenshot_scan.png)
+![matching](assets/screenshot_matching.png)
 ![editor](assets/screenshot_editor.png)
 
 **Backend** (`api/main.py`). You can upload piece images or one photo (which is segmented

@@ -2,6 +2,8 @@
 
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import StripBoard, { Cursor, RemoteDrag } from "@/components/StripBoard";
+import { StatusDialog, Win } from "@/components/Chrome";
+import RestorationSequence, { Phase } from "@/components/RestorationSequence";
 import { API, WS, Doc, Join, JobState, Presence, getJSON, postJSON } from "@/lib/api";
 
 type Snapshot = { doc: number; order: string[]; locked: string[][]; forbidden: string[][] };
@@ -32,7 +34,9 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
   const [state, setState] = useState<JobState | null>(null);
   const [tab, setTab] = useState(0);
   const [heatmap, setHeatmap] = useState(true);
-  const [replayKey, setReplayKey] = useState(0);
+  const [playKey, setPlayKey] = useState(0);
+  const [phase, setPhase] = useState<Phase>("extract");
+  const [focus, setFocus] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -46,7 +50,6 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
   const ws = useRef<WebSocket | null>(null);
   const clientId = useRef<string | null>(null);
   const lastCursor = useRef(0);
-  const solvedOnce = useRef(false);
 
   useEffect(() => {
     const f = () => setWide(window.innerWidth >= 768);
@@ -58,10 +61,6 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
   const applyState = useCallback((s: JobState) => {
     setState((prev) => {
       if (prev && s.seq < prev.seq) return prev; // server ordering: ignore stale states
-      if (s.status === "done" && !solvedOnce.current) {
-        solvedOnce.current = true;
-        setReplayKey((k) => k + 1); // first result: play the pieces-flying-in animation
-      }
       return s;
     });
   }, []);
@@ -102,7 +101,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
 
   const doc: Doc | undefined = state?.documents[tab];
   const cons = state?.constraints[String(tab)] ?? { locked: [], forbidden: [] };
-  const editable = wide && state?.shape === "strip" && state.status === "done";
+  const editable = wide && state?.shape === "strip" && state.status === "done" && phase === "done";
 
   function snapshot(): Snapshot | null {
     if (!doc) return null;
@@ -173,156 +172,190 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
     return () => window.removeEventListener("keydown", h);
   });
 
-  if (!state) return <div className="text-lab-dim font-mono">loading job {id}… {err}</div>;
+  if (!state) {
+    return (
+      <div className="grid place-items-center py-24">
+        <StatusDialog title="Document Scanning Terminal" text={err ? "CONNECTION FAILED" : "CONNECTING TO TERMINAL..."}
+          progress={null} />
+        {err && <p className="mt-4 text-sm text-[#e57373] max-w-md text-center">{err}</p>}
+      </div>
+    );
+  }
 
   const joins = doc?.joins ?? [];
   const avgConf = joins.length ? joins.reduce((a, j) => a + j.confidence, 0) / joins.length : 0;
   const lowConf = joins.filter((j) => !j.blank && j.confidence < 0.25).length;
   const myCursors = Object.values(cursors).filter((c) => c.client !== clientId.current && online.some((o) => o.id === c.client));
+  const running = state.status === "queued" || state.status === "running";
+  const lastStage = state.progress.length ? state.progress[state.progress.length - 1].stage : null;
+  const showSequence = state.status !== "error" && phase !== "done";
+  const detailPiece = phase === "done" ? selected : focus;
+  const pieceCount = Object.keys(state.pieces).length;
 
   return (
-    <div className="space-y-4">
-      {/* header */}
-      <div className="flex flex-wrap items-center gap-3">
-        <h1 className="font-mono text-lg text-white">case <span className="text-lab-accent">{id}</span></h1>
-        <span className={`chip ${state.status === "done" ? "text-lab-ok border-lab-ok/50" : state.status === "error" ? "text-lab-bad" : "text-lab-warn"}`}>{state.status}</span>
-        <span className="chip">{state.shape}</span>
-        {typeof state.extra?.scorer === "string" && <span className="chip">scorer: {state.extra.scorer as string}</span>}
-        <div className="flex-1" />
-        <div className="flex -space-x-2" title="online now">
-          {online.map((o) => (
-            <span key={o.id} title={o.name} className="w-7 h-7 rounded-full border-2 border-lab-bg grid place-items-center text-[10px] font-bold text-black" style={{ background: o.color }}>
-              {o.name.slice(0, 2).toUpperCase()}
-            </span>
-          ))}
+    <div className="space-y-3">
+      {/* workstation header */}
+      <div className="win">
+        <div className="win-title">
+          <span className="x-box" aria-hidden>✕</span>
+          <span className="flex-1 truncate">Document Restoration Software — case {id}</span>
+          <span className="flex items-center gap-1 pr-1" title="online now">
+            {online.map((o) => (
+              <span key={o.id} title={o.name} className="w-3 h-3 border border-black/60" style={{ background: o.color }} />
+            ))}
+          </span>
         </div>
-        <button className="btn" onClick={() => navigator.clipboard?.writeText(window.location.href)}>Copy share link</button>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-2 py-1 text-[11.5px] text-[#c9d0d8]">
+          <span>STATUS: <b className={state.status === "error" ? "text-[#ff6b6b]" : state.status === "done" ? "text-[#9be39b]" : "text-[#ffd166] blink"}>{state.status.toUpperCase()}</b></span>
+          <span>TYPE: <b>{state.shape.toUpperCase()}</b></span>
+          <span>PIECES: <b>{pieceCount || "—"}</b></span>
+          {typeof state.extra?.scorer === "string" && <span>MATCHER: <b>{(state.extra.scorer as string).toUpperCase()}</b></span>}
+          {busy && <span className="text-[#ffd166] blink">{busy.toUpperCase()}…</span>}
+          {err && <span className="text-[#ff6b6b] truncate max-w-md">{err}</span>}
+        </div>
       </div>
 
-      {state.status !== "done" && (
-        <div className="panel p-4 font-mono text-sm">
+      <div className="grid gap-3 lg:grid-cols-[190px_minmax(0,1fr)_280px]">
+        {/* left: control column */}
+        <Win title="Controls" className="order-2 lg:order-1" bodyClass="p-2 space-y-1">
+          {state.documents.length > 1 && <>
+            <div className="caption px-1 pt-1">Documents</div>
+            {state.documents.map((d, i) => (
+              <button key={i} className={`bar-btn ${i === tab ? "on" : ""}`} onClick={() => { setTab(i); setOcr(null); }}>
+                Document {i + 1} ({d.pieces.length})
+              </button>
+            ))}
+          </>}
+          <div className="caption px-1 pt-1">View</div>
+          {state.shape === "strip" && <>
+            <button className={`bar-btn ${heatmap ? "on" : ""}`} onClick={() => setHeatmap((h) => !h)}>Confidence heatmap</button>
+            <button className="bar-btn" disabled={running} onClick={() => setPlayKey((k) => k + 1)}>▶ Replay restoration</button>
+          </>}
+          <div className="caption px-1 pt-1">Edit</div>
+          <button className="bar-btn" disabled={!undo.length || !editable} onClick={() => restore(undo, setUndo, setRedo)}>↶ Undo</button>
+          <button className="bar-btn" disabled={!redo.length || !editable} onClick={() => restore(redo, setRedo, setUndo)}>↷ Redo</button>
+          <button className="bar-btn" disabled={state.status !== "done" || state.shape !== "strip" || !!busy} onClick={loadOcr}>Extract text (OCR)</button>
+          <div className="caption px-1 pt-1">Export</div>
+          <a className="bar-btn leading-[20px]" href={`${API}/api/jobs/${id}/render/${tab}.png`} target="_blank" rel="noreferrer">Download PNG</a>
+          {state.shape === "strip" && <a className="bar-btn leading-[20px]" href={`${API}/api/jobs/${id}/replay.gif?doc=${tab}`} target="_blank" rel="noreferrer">Export replay GIF</a>}
+          <button className="bar-btn" onClick={() => navigator.clipboard?.writeText(window.location.href)}>Copy share link</button>
+          <a className="bar-btn leading-[20px]" href="/">New intake</a>
+          <div className="caption px-1 pt-2">Operators online</div>
+          <div className="sunken p-1 space-y-0.5 text-[11px]">
+            {online.map((o) => (
+              <div key={o.id} className="flex items-center gap-1.5">
+                <i className="inline-block w-2 h-2" style={{ background: o.color }} />{o.name}{o.id === clientId.current ? " (you)" : ""}
+              </div>
+            ))}
+          </div>
+        </Win>
+
+        {/* centre: preview */}
+        <Win title={phase === "extract" && state.status !== "done" ? "Scan Preview" : "Restoration Preview"}
+          className="order-1 lg:order-2 min-w-0" bodyClass="p-1.5">
           {state.status === "error" ? (
-            <div className="space-y-3 font-sans">
-              <div className="text-lab-bad">{state.error}</div>
-              <a className="btn inline-block" href="/">← Try another upload</a>
+            <div className="pane grid place-items-center gap-4 py-16 px-4" style={{ minHeight: 360 }}>
+              <StatusDialog title="Document Restoration" text="RESTORATION FAILED" progress={0}
+                cancelLabel="OK" onCancel={() => { window.location.href = "/"; }} />
+              <p className="max-w-lg text-center text-sm text-[#7a1518] font-semibold">{state.error}</p>
+            </div>
+          ) : showSequence ? (
+            <RestorationSequence jobId={id} sizes={state.pieces} running={running} stage={lastStage}
+              solvedOrder={state.status === "done" && doc ? doc.order : null} playKey={playKey}
+              onPhase={setPhase} onFocus={setFocus} height={wide ? 560 : 380} />
+          ) : doc && state.shape === "strip" ? (
+            <div className="pane p-2 overflow-hidden">
+              <StripBoard jobId={id} doc={doc} sizes={state.pieces} heatmap={heatmap} editable={!!editable}
+                replayKey={0} cursors={myCursors} remoteDrags={Object.values(drags).filter((d) => d.client !== clientId.current)}
+                selected={selected} onSelect={setSelected} onReorder={reorder} onJoin={joinAction}
+                onCursor={sendCursor} onDrag={sendDrag} version={state.seq} />
             </div>
           ) : (
-            <>
-              <div className="label mb-2">solver log</div>
-              {state.progress.map((p, i) => <div key={i} className="text-lab-dim">[{p.t.toFixed(1)}s] {p.stage}</div>)}
-              <div className="animate-pulse text-lab-accent">▮ working…</div>
-            </>
+            <div className="pane p-2 grid place-items-center">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img alt="reconstruction" className="max-h-[75vh]" src={`${API}/api/jobs/${id}/render/${tab}.png?v=${state.seq}`} />
+            </div>
           )}
-        </div>
-      )}
+          {phase === "done" && editable && (
+            <p className="text-[11px] text-[#c9d0d8] px-1 pt-1.5">
+              Drag strips to reorder. Click a seam to lock it (the solver keeps it) or split it (never join these two);
+              everything else is re-solved around your decision. Ctrl+Z / Ctrl+Shift+Z: undo / redo.
+            </p>
+          )}
+          {phase === "done" && !wide && <p className="text-[11px] text-[#ffd166] px-1 pt-1.5">Read-only on small screens — open on a laptop to edit.</p>}
+        </Win>
 
-      {state.status === "done" && doc && (
-        <div className="grid xl:grid-cols-[1fr_320px] gap-4">
-          <div className="space-y-3 min-w-0">
-            {state.documents.length > 1 && (
-              <div className="flex gap-1 flex-wrap">
-                {state.documents.map((d, i) => (
-                  <button key={i} onClick={() => { setTab(i); setOcr(null); }} className={`btn ${i === tab ? "btn-on" : ""}`}>
-                    Document {i + 1} <span className="text-lab-dim">({d.pieces.length})</span>
-                  </button>
+        {/* right: detail panel */}
+        <div className="order-3 space-y-3">
+          <Win title="Restoration Detail" bodyClass="p-2 space-y-2">
+            <ZoomInset jobId={id} pid={detailPiece} size={detailPiece ? state.pieces[detailPiece] : undefined} live={phase !== "done"} />
+            <div className="sunken">
+              <div className="field"><span>Mean join confidence</span><b>{phase === "done" ? `${(avgConf * 100).toFixed(0)}%` : "—"}</b></div>
+              <div className="field"><span>Joins to review</span><b>{phase === "done" ? lowConf : "—"}</b></div>
+              <div className="field"><span>Missing pieces?</span><b>{phase === "done" ? doc?.gaps?.length ?? 0 : "—"}</b></div>
+              <div className="field"><span>Pieces in document</span><b>{doc ? doc.pieces.length : pieceCount || "—"}</b></div>
+              <div className="field"><span>Documents</span><b>{state.documents.length || "—"}</b></div>
+            </div>
+            {state.metrics && phase === "done" && (
+              <div className="sunken">
+                <div className="caption px-2 pt-1">vs ground truth</div>
+                {Object.entries(state.metrics).filter(([, v]) => typeof v === "number").map(([k, v]) => (
+                  <div key={k} className="field"><span>{k.replace(/_/g, " ")}</span><b>{Number(v).toFixed(3)}</b></div>
                 ))}
               </div>
             )}
-            <div className="flex flex-wrap gap-2 items-center">
-              {state.shape === "strip" && <>
-                <label className="btn flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={heatmap} onChange={(e) => setHeatmap(e.target.checked)} /> Confidence heatmap
-                </label>
-                <button className="btn" onClick={() => setReplayKey((k) => k + 1)}>▶ Replay</button>
-                <a className="btn" href={`${API}/api/jobs/${id}/replay.gif?doc=${tab}`} target="_blank" rel="noreferrer">Export GIF</a>
-                <button className="btn" disabled={!undo.length || !editable} onClick={() => restore(undo, setUndo, setRedo)}>↶ Undo</button>
-                <button className="btn" disabled={!redo.length || !editable} onClick={() => restore(redo, setRedo, setUndo)}>↷ Redo</button>
-              </>}
-              <a className="btn" href={`${API}/api/jobs/${id}/render/${tab}.png`} target="_blank" rel="noreferrer">Download PNG</a>
-              {busy && <span className="text-sm text-lab-accent animate-pulse">{busy}…</span>}
-              {err && <span className="text-sm text-lab-bad truncate max-w-md">{err}</span>}
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-[#c9d0d8]">
+              <span><i className="inline-block w-2 h-2 bg-[#2ecc71] mr-1" />sure</span>
+              <span><i className="inline-block w-2 h-2 bg-[#f1c40f] mr-1" />unsure</span>
+              <span><i className="inline-block w-2 h-2 bg-[#e74c3c] mr-1" />doubtful/gap</span>
+              <span><i className="inline-block w-2 h-2 bg-[#38bdf8] mr-1" />locked</span>
             </div>
-            <div className="panel p-3 overflow-hidden">
-              {state.shape === "strip" ? (
-                <StripBoard jobId={id} doc={doc} sizes={state.pieces} heatmap={heatmap} editable={!!editable}
-                  replayKey={replayKey} cursors={myCursors} remoteDrags={Object.values(drags).filter((d) => d.client !== clientId.current)}
-                  selected={selected} onSelect={setSelected} onReorder={reorder} onJoin={joinAction}
-                  onCursor={sendCursor} onDrag={sendDrag} version={state.seq} />
-              ) : (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img alt="reconstruction" className="max-h-[75vh] mx-auto" src={`${API}/api/jobs/${id}/render/${tab}.png?v=${state.seq}`} />
-              )}
-            </div>
-            {editable && <p className="text-xs text-lab-dim">Drag strips to reorder. Click a seam to lock it (the solver keeps it) or split it (never join these two), then everything else is re-solved around your decision. Ctrl+Z / Ctrl+Shift+Z to undo / redo.</p>}
-            {!wide && <p className="text-xs text-lab-warn">Read-only on small screens — open on a laptop to edit.</p>}
-          </div>
-
-          <aside className="space-y-3">
-            <div className="panel p-4 space-y-2">
-              <div className="label">assessment</div>
-              <div className="grid grid-cols-2 gap-2 text-sm">
-                <div><div className="text-2xl font-mono text-white">{(avgConf * 100).toFixed(0)}%</div><div className="text-xs text-lab-dim">mean join confidence</div></div>
-                <div><div className="text-2xl font-mono text-white">{lowConf}</div><div className="text-xs text-lab-dim">joins to review</div></div>
-                <div><div className="text-2xl font-mono text-white">{doc.gaps?.length ?? 0}</div><div className="text-xs text-lab-dim">missing pieces?</div></div>
-                <div><div className="text-2xl font-mono text-white">{doc.pieces.length}</div><div className="text-xs text-lab-dim">pieces</div></div>
-              </div>
-              {state.metrics && (
-                <div className="pt-2 border-t border-lab-line text-xs font-mono text-lab-dim space-y-0.5">
-                  <div className="label mb-1">vs ground truth</div>
-                  {Object.entries(state.metrics).filter(([, v]) => typeof v === "number").map(([k, v]) => (
-                    <div key={k} className="flex justify-between"><span>{k}</span><span className="text-white">{Number(v).toFixed(3)}</span></div>
-                  ))}
-                </div>
-              )}
-              <div className="flex gap-3 text-[11px] text-lab-dim pt-1">
-                <span><i className="inline-block w-2 h-2 bg-lab-ok mr-1" />sure</span>
-                <span><i className="inline-block w-2 h-2 bg-lab-warn mr-1" />unsure</span>
-                <span><i className="inline-block w-2 h-2 bg-lab-bad mr-1" />doubtful/gap</span>
-                <span><i className="inline-block w-2 h-2 bg-sky-400 mr-1" />locked</span>
-              </div>
-            </div>
-
-            {selected && (
-              <div className="panel p-4 space-y-2 text-sm">
-                <div className="label">selected piece</div>
-                <div className="font-mono text-white">{selected}</div>
-                {state.documents.length > 1 && editable && (
-                  <div className="flex items-center gap-2">
-                    <span className="text-lab-dim text-xs">move to</span>
-                    <select className="bg-lab-bg border border-lab-line rounded px-2 py-1 text-sm" value={tab}
-                      onChange={(e) => moveToDoc(selected, state.documents[Number(e.target.value)].doc)}>
-                      {state.documents.map((d, i) => <option key={i} value={i}>Document {i + 1}</option>)}
-                    </select>
-                  </div>
-                )}
+            {selected && phase === "done" && state.documents.length > 1 && editable && (
+              <div className="flex items-center gap-2 text-[11.5px]">
+                <span>Move {selected} to</span>
+                <select className="sunken px-1 py-0.5 text-[11.5px]" value={tab}
+                  onChange={(e) => moveToDoc(selected, state.documents[Number(e.target.value)].doc)}>
+                  {state.documents.map((d, i) => <option key={i} value={i}>Document {i + 1}</option>)}
+                </select>
               </div>
             )}
+          </Win>
 
-            {state.shape === "strip" && (
-              <div className="panel p-4 space-y-2">
-                <div className="flex items-center"><div className="label flex-1">extracted text (OCR)</div>
-                  <button className="btn" onClick={loadOcr} disabled={!!busy}>{ocr ? "Refresh" : "Read text"}</button></div>
-                {ocr && (
-                  <>
-                    <div className="text-xs text-lab-dim">readability {(ocr.readability.score * 100).toFixed(0)}% · {(ocr.readability.dict_fraction * 100).toFixed(0)}% dictionary words</div>
-                    <div className="text-sm leading-relaxed max-h-72 overflow-y-auto">
-                      {ocr.words.map((w, i) => (
-                        <span key={i} className={w.known ? "" : "bg-lab-bad/25 text-red-200 rounded px-0.5"} title={w.known ? "" : `uncertain (conf ${w.conf.toFixed(0)})`}>{w.text} </span>
-                      ))}
-                    </div>
-                  </>
-                )}
+          {ocr && (
+            <Win title="Text Extraction" bodyClass="p-2 space-y-1">
+              <div className="text-[11px] text-[#c9d0d8]">READABILITY {(ocr.readability.score * 100).toFixed(0)}% · {(ocr.readability.dict_fraction * 100).toFixed(0)}% DICTIONARY WORDS</div>
+              <div className="pane p-2 text-[13px] leading-relaxed max-h-72 overflow-y-auto">
+                {ocr.words.map((w, i) => (
+                  <span key={i} className={w.known ? "" : "bg-[#c0262c]/25 text-[#7a1518] px-0.5"} title={w.known ? "" : `uncertain (conf ${w.conf.toFixed(0)})`}>{w.text} </span>
+                ))}
               </div>
-            )}
+            </Win>
+          )}
 
-            <div className="panel p-4 text-xs text-lab-dim space-y-1">
-              <div className="label">collaborators</div>
-              {online.map((o) => <div key={o.id}><span className="inline-block w-2 h-2 rounded-full mr-2" style={{ background: o.color }} />{o.name}{o.id === clientId.current ? " (you)" : ""}</div>)}
-              <a className="underline hover:text-white" href={`${API}/api/jobs/${id}/corrections`} target="_blank" rel="noreferrer">export corrections for fine-tuning</a>
-            </div>
-          </aside>
+          <a className="block text-[11px] text-[#9aa3ad] underline px-1" href={`${API}/api/jobs/${id}/corrections`} target="_blank" rel="noreferrer">
+            export corrections for fine-tuning
+          </a>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** Magnified view of one piece, like the close-up inset on the restoration monitor. */
+function ZoomInset({ jobId, pid, size, live }: { jobId: string; pid: string | null; size?: { w: number; h: number }; live: boolean }) {
+  return (
+    <div className="pane relative overflow-hidden" style={{ height: 210 }}>
+      {pid && size ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={`${API}/api/jobs/${jobId}/pieces/${pid}.png`} alt={pid}
+          className="scan-tint absolute left-1/2 -translate-x-1/2"
+          style={{ width: "100%", height: "auto", top: 0, transform: "translateX(-50%)", imageRendering: "pixelated",
+                   animation: live ? "pan 3.2s ease-in-out infinite alternate" : undefined }} />
+      ) : (
+        <div className="absolute inset-0 grid place-items-center text-[11px] text-[#5b6a7a]">{live ? "AWAITING SECTION…" : "SELECT A PIECE"}</div>
       )}
+      <div className="absolute left-1 bottom-1 text-[10px] bg-black/70 text-white px-1">{pid ? `SECTION ${pid.toUpperCase()} · 4×` : "ZOOM 4×"}</div>
+      <style>{`@keyframes pan { from { transform: translate(-50%, 0); } to { transform: translate(-50%, calc(-100% + 210px)); } }`}</style>
     </div>
   );
 }
