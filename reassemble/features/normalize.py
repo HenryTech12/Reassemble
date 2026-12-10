@@ -22,7 +22,7 @@ def mask_angle(mask: np.ndarray) -> float:
     strip's long axis.  PCA is robust to frayed edges because those are a tiny fraction of
     the pixels.
     """
-    ys, xs = np.nonzero(mask)
+    ys, xs = np.nonzero(mask[::2, ::2] if mask.size > 400_000 else mask)  # subsample big masks
     if len(xs) < 10:
         return 0.0
     pts = np.stack([xs - xs.mean(), ys - ys.mean()], 1).astype(np.float64)

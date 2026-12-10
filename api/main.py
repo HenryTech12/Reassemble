@@ -83,12 +83,14 @@ class Job:
     sockets: dict[str, tuple[WebSocket, dict]] = field(default_factory=dict)
     created: float = field(default_factory=time.time)
     extra: dict[str, Any] = field(default_factory=dict)
+    sizes: dict[str, dict] = field(default_factory=dict)  # piece sizes survive eviction
 
     def public(self) -> dict:
         return {"id": self.id, "status": self.status, "shape": self.shape, "error": self.error,
                 "seq": self.seq, "progress": self.progress[-20:], "documents": self.documents,
                 "labels": self.labels, "constraints": {str(k): v for k, v in self.constraints.items()},
-                "pieces": {pid: {"w": p.width, "h": p.height} for pid, p in self.pieces.items()},
+                "pieces": ({pid: {"w": p.width, "h": p.height} for pid, p in self.pieces.items()}
+                           if self.pieces else self.sizes),
                 "online": [info for _, info in self.sockets.values()], "extra": self.extra,
                 "metrics": self.extra.get("metrics")}
 
@@ -116,15 +118,45 @@ def broadcast_threadsafe(job: Job, msg: dict) -> None:
 
 def get_job(job_id: str) -> Job:
     if job_id not in JOBS:
-        raise HTTPException(404, "no such job")
-    return JOBS[job_id]
+        raise HTTPException(404, "This job is no longer on the server (it may have restarted). Please start a new one.")
+    return ensure_loaded(JOBS[job_id])
+
+
+def ensure_loaded(job: Job) -> Job:
+    """Reload an evicted job's pieces (and features, for strips) from its folder on disk."""
+    if job.status != "done" or job.pieces:
+        return job
+    with job.lock:
+        if job.pieces:
+            return job
+        pieces, _ = load_case(job.folder)
+        if job.shape == "strip":
+            job.prep = prepare(pieces)
+            job.pieces = {p.id: p for p in job.prep.pieces}
+        else:
+            job.pieces = {p.id: p for p in pieces}
+        job.extra.pop("evicted", None)
+    return job
 
 
 # --------------------------------------------------------------------------- solving
 
 
+def _rss_mb() -> int:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return -1
+
+
 def _emit(job: Job, event: dict) -> None:
     event = dict(event, t=round(time.time() - job.created, 2))
+    # one log line per stage with memory use: makes out-of-memory kills diagnosable
+    print(f"job {job.id} t={event['t']}s rss={_rss_mb()}MB stage={event.get('stage')}", flush=True)
     job.progress.append(event)
     broadcast_threadsafe(job, {"type": "progress", "event": event})
 
@@ -144,11 +176,45 @@ def _evaluate(job: Job) -> None:
         job.extra["metrics"] = m
 
 
+MAX_LIVE_JOBS = 1     # jobs that keep their full in-memory data (pieces, features, costs)
+# One heavy job at a time: two photo jobs in parallel would double peak memory, which a
+# 512 MB instance cannot afford.  Others wait in line (their page shows "queued").
+SOLVE_SLOT = threading.Semaphore(1)
+MAX_JOBS = 30         # jobs remembered at all; older ones are forgotten
+
+
+def _release_memory() -> None:
+    """Keep memory flat on small instances (Render's free plan has 512 MB).
+
+    Finished jobs used to keep every piece image, feature and cost matrix forever, so
+    memory grew with each job until the host killed the server.  Only the most recent
+    jobs stay editable in memory; older ones are dropped (their files stay in runs/).
+    """
+    import gc
+    jobs = sorted(JOBS.values(), key=lambda j: j.created)
+    for j in jobs[:-MAX_JOBS]:
+        if not j.sockets:
+            JOBS.pop(j.id, None)
+    live = [j for j in sorted(JOBS.values(), key=lambda j: j.created) if j.status in ("done", "error")]
+    for j in live[:-MAX_LIVE_JOBS]:
+        if not j.sockets and (j.prep is not None or j.pieces):
+            j.sizes = {pid: {"w": p.width, "h": p.height} for pid, p in j.pieces.items()}
+            j.prep, j.pieces, j.cost_cache = None, {}, {}
+            j.extra["evicted"] = True
+    gc.collect()
+    try:  # hand freed heap pages back to the OS (glibc); no-op elsewhere
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _finish(job: Job) -> None:
     job.status = "done"
     job.seq += 1
     _evaluate(job)
     broadcast_threadsafe(job, {"type": "state", "state": job.public()})
+    _release_memory()
 
 
 class UserFacingError(Exception):
@@ -164,12 +230,11 @@ def _capture_photo(job: Job, path: Path) -> None:
     img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise UserFacingError("Could not read the uploaded image. Please upload a JPG or PNG.")
-    # very large phone photos: cap the long side so segmentation stays fast and in memory
-    h, w = img.shape[:2]
-    if max(h, w) > 4000:
-        f = 4000 / max(h, w)
-        img = cv2.resize(img, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA)
-    pieces, rep = capture(img)
+    from reassemble.capture.pipeline import CaptureError
+    try:
+        pieces, rep = capture(img)  # caps the photo at 2400 px itself
+    except CaptureError as e:
+        raise UserFacingError(str(e))
     for p in pieces:
         save_rgba(job.folder / "pieces" / f"{p.id}.png", p.image)
     job.extra["capture"] = {"pieces": rep.n_pieces, "markers": rep.markers_found,
@@ -179,6 +244,16 @@ def _capture_photo(job: Job, path: Path) -> None:
 
 
 def run_solve(job: Job, opts: SolveOptions) -> None:
+    if not SOLVE_SLOT.acquire(blocking=False):
+        _emit(job, {"stage": "waiting for another job to finish"})
+        SOLVE_SLOT.acquire()
+    try:
+        _run_solve(job, opts)
+    finally:
+        SOLVE_SLOT.release()
+
+
+def _run_solve(job: Job, opts: SolveOptions) -> None:
     try:
         job.status = "running"
         _emit(job, {"stage": "loading"})
@@ -219,6 +294,7 @@ def run_solve(job: Job, opts: SolveOptions) -> None:
     except UserFacingError as e:
         job.status, job.error = "error", str(e)
         broadcast_threadsafe(job, {"type": "state", "state": job.public()})
+        _release_memory()
     except Exception as e:  # surface errors to the UI instead of dying silently
         job.status, job.error = "error", f"Something went wrong on the server ({type(e).__name__}: {e})."
         broadcast_threadsafe(job, {"type": "state", "state": job.public()})

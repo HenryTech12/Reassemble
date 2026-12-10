@@ -230,8 +230,9 @@ def cmd_capture(args: argparse.Namespace) -> int:
         pt = json.loads(tf.read_text())
         cen = pt["centres_mat"]
         mapping = {}
+        from .capture.pipeline import to_mat_coords
         for p in pieces:
-            c = np.array(p.meta["centre"])
+            c = to_mat_coords(rep, p.meta["centre"], pt.get("upscale", 1.0))
             mapping[min(cen, key=lambda k: np.linalg.norm(np.array(cen[k]) - c))] = p.id
         truth = {"kind": "strip", "order": [mapping.get(k, f"missing_{k}") for k in pt["order"]],
                  "missing": [f"missing_{k}" for k in pt["order"] if k not in mapping]}

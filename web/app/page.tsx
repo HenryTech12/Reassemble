@@ -149,9 +149,9 @@ export default function Home() {
   );
 }
 
-/** Downscale big phone photos before upload: 3000 px on the long side is plenty for
- * segmentation, and a 12 MP photo shrinks from ~5 MB to well under 1 MB on mobile data. */
-async function shrinkPhoto(file: File, maxSide = 3000): Promise<Blob | File> {
+/** Downscale very large photos before upload. 4000 px (a typical 12 MP phone camera) keeps
+ * the detail at strip edges that matching depends on; bigger photos add upload time only. */
+async function shrinkPhoto(file: File, maxSide = 4000): Promise<Blob | File> {
   try {
     const bmp = await createImageBitmap(file);
     const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));

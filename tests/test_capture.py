@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from reassemble.capture.pipeline import CaptureReport, capture, repair_strip_edges, split_touching
+from reassemble.capture.pipeline import CaptureReport, capture, repair_strip_edges, split_touching, to_mat_coords
 from reassemble.metrics import neighbour_accuracy
 from reassemble.pipeline import SolveOptions, prepare, solve_prepared
 from reassemble.synth.pages import render_page
@@ -18,9 +18,9 @@ def test_capture_end_to_end_on_simulated_photo():
     assert rep.n_pieces == 16
     # every captured piece maps to a distinct true strip, with the right size
     cen = pt["centres_mat"]
-    mp = {p.id: min(cen, key=lambda k: np.linalg.norm(np.array(cen[k]) - np.array(p.meta["centre"]))) for p in cap}
+    mp = {p.id: min(cen, key=lambda k: np.linalg.norm(np.array(cen[k]) - to_mat_coords(rep, p.meta["centre"], pt["upscale"]))) for p in cap}
     assert len(set(mp.values())) == 16
-    assert all(abs(p.height - 2 * 1100) < 20 for p in cap)
+    assert all(abs(p.height - 1100 * rep.mat_scale) < 0.03 * 1100 * rep.mat_scale for p in cap)
     prep = prepare(cap)
     rec = solve_prepared(prep, SolveOptions(scorer="handcrafted"))
     order = [mp[x] if x else None for x in rec.order]

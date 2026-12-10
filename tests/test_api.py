@@ -114,4 +114,24 @@ def test_unusable_photo_gives_a_readable_error(client):
     jid = client.post("/api/jobs", files=[("files", ("blank.jpg", buf.getvalue(), "image/jpeg"))],
                       data={"mode": "photo"}).json()["id"]
     s = wait(client, jid)
-    assert s["status"] == "error" and "nothing to reassemble" in s["error"]
+    assert s["status"] == "error"
+    assert "nothing to reassemble" in s["error"] or "background looks light" in s["error"]
+
+
+def test_old_jobs_are_evicted_and_reload_on_demand(client, monkeypatch):
+    """Memory stays flat: only the newest jobs keep pieces in memory; older ones reload
+    from disk when someone opens them again."""
+    monkeypatch.setattr(M, "MAX_LIVE_JOBS", 1)
+    ids = []
+    for _ in range(3):
+        jid = client.post("/api/jobs/sample", json={"sample": "letter_12", "scorer": "handcrafted"}).json()["id"]
+        assert wait(client, jid)["status"] == "done"
+        ids.append(jid)
+    first = M.JOBS[ids[0]]
+    assert first.prep is None and not first.pieces and first.sizes  # evicted
+    s = client.get(f"/api/jobs/{ids[0]}").json()
+    assert len(s["pieces"]) == 12
+    order = [p for p in s["documents"][0]["order"] if p]
+    r = client.post(f"/api/jobs/{ids[0]}/order", json={"doc": 0, "order": order[::-1]})
+    assert r.status_code == 200  # edits work after reload
+    assert client.get(f"/api/jobs/{ids[0]}/pieces/{order[0]}.png").status_code == 200

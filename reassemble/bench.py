@@ -205,7 +205,7 @@ def torn_benchmark(seeds=range(20, 23), kinds=("memo", "letter", "photo", "handw
 
 def capture_benchmark(kinds=("memo", "letter", "invoice", "handwriting", "photo"), seeds=(33, 34), n: int = 24) -> dict:
     """Simulated phone photo -> capture -> solve, content-neighbour accuracy per scorer."""
-    from .capture.pipeline import capture
+    from .capture.pipeline import capture, to_mat_coords
     from .synth.photo import compose_photo
     out = {"handcrafted": [], "learned": [], "pieces_found": []}
     for kind in kinds:
@@ -215,7 +215,7 @@ def capture_benchmark(kinds=("memo", "letter", "invoice", "handwriting", "photo"
             photo, pt = compose_photo(pieces, seed=seed)
             cap, rep = capture(photo)
             cen = pt["centres_mat"]
-            mp = {p.id: min(cen, key=lambda k: np.linalg.norm(np.array(cen[k]) - np.array(p.meta["centre"])))
+            mp = {p.id: min(cen, key=lambda k: np.linalg.norm(np.array(cen[k]) - to_mat_coords(rep, p.meta["centre"], pt["upscale"])))
                   for p in cap}
             out["pieces_found"].append(len(set(mp.values())) / n)
             prep = prepare(cap)
