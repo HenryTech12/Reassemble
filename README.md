@@ -448,8 +448,28 @@ vignetting, a random perspective, sensor noise and JPEG compression.
 | 10 simulated photos (5 page types × 2 seeds, 24 strips) | result |
 |---|---|
 | pieces found and segmented correctly | **100 %** |
-| content-neighbour, handcrafted scorer | 0.781 |
-| content-neighbour, learned scorer | **0.828** |
+| content-neighbour, handcrafted scorer | 0.786 |
+| content-neighbour, learned scorer | **0.837** |
+
+**Real photos (hand-torn, touching, busy background).** The first real photo tested was a
+handwritten page ("Dog are gentle species aren't they") torn into six strips and laid
+back roughly in place: touching, partly overlapping, on a colourful notebook cover. Three
+things were added for it (`tests/fixtures/torn_strips_overlapping.jpg` is now a test):
+
+* **Busy backgrounds.** "Paper" now means bright *and* not colourful (CIELAB lightness
+  minus a chroma penalty). If the plain threshold gives one giant region or a cloud of
+  fragments, a stricter one tied to the whitest paper in the photo is used instead.
+* **Hand-torn strips** are recognised from their ragged long edges (decided over the
+  whole set, not strip by strip), their edges are never "repaired" or stretched, and they
+  are solved as a 1D ordering problem (`solve_torn_strips`).
+* **Touching or overlapping strips** (`reassemble/capture/tears.py`) show up as one white
+  region. Tears leave a vertical trace: a dark gap, a thin shadow, or a brightness step.
+  Top-to-bottom paths along that evidence are found by dynamic programming (as in seam
+  carving), and the paper is cut along them. The overlaps hide parts of the outlines, so
+  outline matching can't order these pieces (true neighbours scored no better than
+  random pairs). The one reliable clue is the layout itself, so the result keeps the
+  order the strips were laid in (method `as-laid`, with a note in the UI), and the editor
+  can still reorder it.
 
 What I learned debugging this: **resolution matters more than anything**. At the
 generator's 100 dpi, letter strokes are about 2 px wide, and any real capture loses about
@@ -579,6 +599,10 @@ reported and skipped; it doesn't stop the run.
 * **Web editor**: dragging, locking and splitting are implemented for strip shreds. Cross-cut
   and torn results are shown read-only. Jobs live in server memory (plus `runs/` on disk)
   and don't survive an API restart.
+* **Touching/overlapping pieces** are cut apart along the tears and kept *as laid*: if
+  they were laid touching but in the wrong order, the result is in that wrong order too.
+  Where one strip covers another, the hidden part is lost. Strips lying across each other
+  at large angles, or crumpled, are not handled. Tested on one real photo so far.
 * **Capture** assumes strips are laid roughly upright (within ±45°). A strip that is upside
   down can't be told apart, and capture is not yet tuned on real photos; the mat, threshold
   and erosion values were chosen on simulated ones. **Next step needs a person:** print

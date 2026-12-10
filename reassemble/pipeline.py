@@ -311,13 +311,17 @@ def solve_mixed(prep: Prepared, opts: SolveOptions | None = None, k: int | None 
 def detect_shape(pieces: list[Piece]) -> str:
     """Guess the shred type from piece geometry.
 
-    Tall thin pieces are strips; pieces whose paper fills much less than their bounding
-    box have irregular (torn) outlines; anything else is a cross-cut rectangle.
+    Tall thin pieces with straight long edges are strips (tall pieces with ragged edges
+    are hand-torn); pieces whose paper fills much less than their bounding box have
+    irregular (torn) outlines; anything else is a cross-cut rectangle.
     """
     aspect = np.median([p.height / max(p.width, 1) for p in pieces])
     fill = np.median([p.mask.mean() for p in pieces])
     if aspect > 3:
-        return "strip"
+        # tall pieces are shredder strips unless their long edges are ragged (hand tears)
+        from .capture.pipeline import TORN_RAGGEDNESS, edge_raggedness
+        ragged = np.median([edge_raggedness(p.mask) for p in pieces[:20]])
+        return "torn" if ragged > TORN_RAGGEDNESS else "strip"
     if fill < 0.975:
         return "torn"
     return "grid"
@@ -348,6 +352,85 @@ def solve_grid_pieces(pieces: list[Piece], rows: int | None = None, cols: int | 
                           runtime_s=res.runtime_s)
 
 
+def solve_torn_strips(pieces: list[Piece]) -> Reconstruction:
+    """Tall pieces torn top-to-bottom (a page torn into vertical strips by hand).
+
+    That is a left-to-right *ordering* problem, like shredder strips, but the seams are
+    ragged.  Each ordered pair is scored by how well A's right tear outline fits B's left
+    one (``pair_match`` with a tilt term for slightly rotated pieces), the order comes from
+    the strip solver (the page's straight outer edges are cheap to put at either end), and
+    the pieces are laid out using the offsets measured for each chosen seam.
+    """
+    from .solve.strips import BIG, solve_strips
+    from .solve.torn import _straight, boundary_profile, pair_match
+
+    t0 = time.perf_counter()
+    # Pieces torn from one page this way are all tall; a short, squat fragment among them
+    # is a speck of background or a corner that can't be one of the strips.  Leave it out
+    # of the chain (reported as unplaced) instead of forcing it into a seam.
+    med_h = float(np.median([p.height for p in pieces]))
+    unplaced = [p.id for p in pieces if p.height < 0.5 * med_h]
+    pieces = [p for p in pieces if p.height >= 0.5 * med_h]
+    n = len(pieces)
+    C = np.full((n, n), BIG)
+    off: dict[tuple[int, int], tuple[int, int]] = {}
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                c, dx, dy, _ = pair_match(pieces[i], pieces[j], fit_tilt=True)
+                if np.isfinite(c):
+                    C[i, j] = c
+                    off[i, j] = (dx, dy)
+    finite = C[C < BIG]
+    scale = float(np.median(finite)) if finite.size else 1.0
+
+    def border(p: Piece, side: str) -> float:
+        x, has = boundary_profile(p, side)
+        return 0.0 if (has.mean() < 0.3 or _straight(x, has, tol=1.5)) else scale
+    start = np.array([border(p, "left") for p in pieces])
+    end = np.array([border(p, "right") for p in pieces])
+    order = solve_strips(C, start, end, methods=("greedy", "atsp"))["best"].order
+    ids = [p.id for p in pieces]
+    pos = {order[0]: (0, 0)}
+    joins = []
+    for a, b in zip(order, order[1:]):
+        dx, dy = off.get((a, b), (pieces[a].width, 0))
+        pos[b] = (pos[a][0] + dx, pos[a][1] + dy)
+        conf = float(np.clip(1 - C[a, b] / (2 * scale), 0, 1)) if C[a, b] < BIG else 0.0
+        joins.append({"left": ids[a], "right": ids[b], "side": "lr", "cost": float(C[a, b]),
+                      "confidence": conf, "dx": int(dx), "dy": int(dy)})
+    x0 = min(x for x, _ in pos.values())
+    y0 = min(y for _, y in pos.values())
+    positions = {ids[i]: [int(x - x0), int(y - y0)] for i, (x, y) in pos.items()}
+    return Reconstruction(order=[ids[i] for i in order], joins=joins, method="torn-strips",
+                          runtime_s=time.perf_counter() - t0,
+                          extra={"positions": positions, "rotations": {}, "unplaced": unplaced})
+
+
+def layout_reconstruction(pieces: list[Piece], layout: dict[str, list[int]]) -> Reconstruction:
+    """Keep pieces where they were photographed.
+
+    Used when the pieces were laid touching or overlapping and had to be cut apart along
+    the tears (``capture.tears``).  Their outlines are then partly hidden or partly
+    artificial (the cut through an overlap), so outline matching has nothing reliable to
+    work with, and the one solid piece of evidence is how they were laid: people put torn
+    strips back roughly in place.  The result is the arrangement as laid, cleaned of the
+    background; the editor can still reorder it.
+    """
+    t0 = time.perf_counter()
+    ids = sorted((p.id for p in pieces), key=lambda i: layout[i][0])
+    x0 = min(v[0] for v in layout.values())
+    y0 = min(v[1] for v in layout.values())
+    positions = {i: [int(layout[i][0] - x0), int(layout[i][1] - y0)] for i in ids}
+    joins = [{"left": a, "right": b, "side": "lr", "cost": 0.0, "confidence": 0.5,
+              "dx": positions[b][0] - positions[a][0], "dy": positions[b][1] - positions[a][1]}
+             for a, b in zip(ids, ids[1:])]
+    return Reconstruction(order=ids, joins=joins, method="as-laid", runtime_s=time.perf_counter() - t0,
+                          extra={"positions": positions, "rotations": {}, "unplaced": [],
+                                 "note": "Pieces were touching or overlapping in the photo, so they were "
+                                         "cut apart along the tears and kept in the order you laid them."})
+
+
 def solve_torn_pieces(pieces: list[Piece], deskew_threshold: float = 0.4) -> Reconstruction:
     """Torn-paper assembly.  If the pieces' text lines show they were photographed
     rotated (median |angle| above ``deskew_threshold`` degrees), each piece is deskewed
@@ -355,6 +438,11 @@ def solve_torn_pieces(pieces: list[Piece], deskew_threshold: float = 0.4) -> Rec
     would be as large as the rotation itself, so the pieces are used as they are."""
     from .solve.torn import assemble, assemble_rotated, text_angle
 
+    # judge the shape on the full-size pieces: small crumbs would drag the median down
+    hmax = max(p.height for p in pieces)
+    big = [p for p in pieces if p.height >= 0.5 * hmax]
+    if np.median([p.height / max(p.width, 1) for p in big]) > 3:
+        return solve_torn_strips(pieces)  # torn top-to-bottom: a 1D ordering problem
     est = [text_angle(p) for p in pieces]
     strong = [abs(a) for a, s in est if s > 1.1]
     rotations: dict[str, float] = {}

@@ -41,6 +41,9 @@ class CaptureReport:
     input_scale: float = 1.0     # resize applied to the photo before processing
     rejected_small: int = 0
     notes: list[str] = field(default_factory=list)
+    # set when the pieces were cut out of one touching/overlapping layout: each piece's
+    # top-left corner in the photo (rectified frame), i.e. the arrangement as laid
+    layout: dict[str, list[int]] | None = None
 
 
 def find_markers(img_bgr: np.ndarray) -> dict[int, np.ndarray]:
@@ -94,7 +97,15 @@ def rectify(img_bgr: np.ndarray, report: CaptureReport, scale: float = 2.0,
 
 
 def lightness(img_bgr: np.ndarray) -> np.ndarray:
-    return cv2.GaussianBlur(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)[..., 0], (5, 5), 0)
+    """'Whiteness' used to tell paper from background: CIELAB lightness minus a penalty
+    for colourfulness, lightly blurred.  For white or grey paper on a dark surface this is
+    plain lightness; anything colourful (a printed notebook cover, a pastel table) scores
+    low even when it is as bright as paper.  A little chroma is tolerated: paper under
+    warm or cool light is slightly tinted too."""
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    chroma = np.abs(lab[..., 1].astype(np.int16) - 128) + np.abs(lab[..., 2].astype(np.int16) - 128)
+    score = np.clip(lab[..., 0].astype(np.int16) - 3 * np.maximum(chroma - 16, 0), 0, 255).astype(np.uint8)
+    return cv2.GaussianBlur(score, (5, 5), 0)
 
 
 def paper_mask(img_bgr: np.ndarray, level: float | None = None) -> np.ndarray:
@@ -134,6 +145,10 @@ def flat_field(img_bgr: np.ndarray, mask: np.ndarray, down: int = 16, rows: int 
     light_small = num / np.maximum(den, 1e-3)
     target = (light_small[m > 0].mean(0) if m.any() else np.full(3, 230.0)).astype(np.float32)
     gain_small = target / np.maximum(light_small, 1.0)
+    # Far from any paper the estimate has no support (den ~ 0) and the gain explodes,
+    # turning dark background white.  Lighting only varies so much across one photo:
+    # no correction where there's no paper nearby, and cap it elsewhere.
+    gain_small = np.where(den > 0.02, np.clip(gain_small, 0.6, 1.8), 1.0).astype(np.float32)
     out = np.empty_like(img_bgr)
     for y0 in range(0, h, rows):
         y1 = min(h, y0 + rows)
@@ -219,8 +234,12 @@ class CaptureError(Exception):
     """A photo we cannot segment; the message is written for the person who took it."""
 
 
-def extract_piece(img_bgr: np.ndarray, region: np.ndarray, pid: str) -> Piece:
-    """Crop one labelled region, deskew it (strips only), return RGBA."""
+def extract_piece(img_bgr: np.ndarray, region: np.ndarray, pid: str, repair: bool = True,
+                  deskew: bool = True) -> Piece:
+    """Crop one labelled region, deskew it (strips only), return RGBA.
+
+    ``repair`` straightens the long edges of strips; the caller turns it off for a set of
+    hand-torn pieces (the decision is made over the whole set, see ``capture``)."""
     bx, by, bw, bh = cv2.boundingRect(region.astype(np.uint8))
     pad = 6
     y0, y1 = max(0, by - pad), min(region.shape[0], by + bh + pad)
@@ -234,12 +253,13 @@ def extract_piece(img_bgr: np.ndarray, region: np.ndarray, pid: str) -> Piece:
     # Rotate colour and mask *separately* (colour fully opaque, so pixels just outside the
     # thresholded mask keep their real colour for the edge repair), in 8-bit: a float
     # RGBA copy of a large piece costs 4x the memory.  Only strips are deskewed.
-    if elongated and abs(ang) > 0.05:
+    rotated = deskew and elongated and abs(ang) > 0.05
+    if rotated:
         rgb, m = _rotate_u8(rgb, -ang), _rotate_u8(m, -ang)
     rgba = np.dstack([rgb, np.where(m > 127, 255, 0).astype(np.uint8)])
     del rgb, m
-    if rgba.shape[0] > 2.5 * rgba.shape[1]:
-        rgba = repair_strip_edges(rgba)
+    if repair and rgba.shape[0] > 2.5 * rgba.shape[1]:
+        rgba = repair_strip_edges(rgba)  # straight cut edges only: never flatten a tear
     if ERODE:
         # shave the outermost pixel: a mix of paper and background colour
         a = cv2.erode(rgba[..., 3], np.ones((1, 2 * ERODE + 1), np.uint8))
@@ -247,9 +267,35 @@ def extract_piece(img_bgr: np.ndarray, region: np.ndarray, pid: str) -> Piece:
     bx, by, bw, bh = cv2.boundingRect(rgba[..., 3])
     rgba = rgba[by:by + bh, bx:bx + bw].copy()
     rgba[rgba[..., 3] == 0, :3] = 0
-    return Piece(id=pid, image=rgba, meta={"source_bbox": [int(x0), int(y0), int(x1), int(y1)],
-                                            "rotation_deg": float(ang),
+    meta_extra = {} if rotated else {"origin": [int(x0 + bx), int(y0 + by)]}  # top-left in img_bgr
+    return Piece(id=pid, image=rgba, meta={**meta_extra, "source_bbox": [int(x0), int(y0), int(x1), int(y1)],
+                                            "rotation_deg": float(ang) if rotated else 0.0,
                                             "centre": [float(bx + bw / 2), float(by + bh / 2)]})
+
+
+def edge_raggedness(mask: np.ndarray) -> float:
+    """Median deviation (px) of the left/right outline from a straight line.
+
+    Shredder cuts are straight (well under a pixel or two, even after capture noise);
+    hand tears wander by several pixels.  Rows on the strip's ends are ignored."""
+    h, w = mask.shape
+    rows = np.flatnonzero(mask.any(1))
+    if len(rows) < 20:
+        return 0.0
+    rows = rows[int(0.05 * len(rows)):int(0.95 * len(rows))]
+    devs = []
+    for side in ("left", "right"):
+        x = np.argmax(mask[rows], 1) if side == "left" else w - 1 - np.argmax(mask[rows][:, ::-1], 1)
+        fit = np.polyval(np.polyfit(rows, x, 1), rows)
+        devs.append(float(np.median(np.abs(x - fit))))
+    return max(devs)
+
+
+TORN_RAGGEDNESS = 1.6   # px; median over a set (shredder sets ~0.7, torn sets 2-4)
+
+
+def is_ragged(mask: np.ndarray, tol: float = TORN_RAGGEDNESS) -> bool:
+    return edge_raggedness(mask) > tol
 
 
 def repair_strip_edges(rgba: np.ndarray, window: int = 41) -> np.ndarray:
@@ -318,6 +364,41 @@ def to_mat_coords(rep: "CaptureReport", xy, truth_scale: float) -> "np.ndarray":
     return xy / rep.input_scale  # unrectified: photo pixel coordinates
 
 
+def _looks_wrong(labels: np.ndarray, max_pieces: int) -> bool:
+    """Segmentation that can't be a set of separate pieces: one region covering a large
+    part of the photo, or far too many fragments."""
+    n = int(labels.max())
+    if n == 0 or n > max_pieces:
+        return True
+    areas = np.bincount(labels.ravel())[1:]
+    return bool(areas.max() > 0.22 * labels.size and (n <= 2 or areas.max() > 0.6 * areas.sum()))
+
+
+def _strict_paper_mask(small: np.ndarray, level: float) -> np.ndarray:
+    """Paper mask for bright, colourful or cluttered backgrounds.
+
+    Paper is the *whitest* thing in the photo: tie the threshold to the brightest paper
+    actually present (99.5th percentile), and keep only regions that contain some truly
+    white "seed" pixels (hysteresis), so grey or pastel patches of background are dropped.
+    The stricter threshold can cut a narrow strip in two along a line of text; text lines
+    are horizontal and thin, so gaps are closed *vertically* only (neighbouring pieces,
+    separated sideways, don't merge)."""
+    Ls = lightness(small)
+    ref = float(np.percentile(Ls, 99.5))
+    mask = paper_mask(small, max(level, 140.0, 0.75 * ref))
+    k_v = max(3, int(0.02 * small.shape[0]) | 1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, k_v)))
+    n_c, lab_c, st_c, _ = cv2.connectedComponentsWithStats(mask)
+    seeds = Ls > 0.9 * ref
+    seed_count = np.bincount(lab_c.ravel(), weights=seeds.ravel(), minlength=n_c)
+    biggest = st_c[1:, cv2.CC_STAT_AREA].max() if n_c > 1 else 0
+    keep = np.zeros(n_c, bool)
+    for c in range(1, n_c):
+        area = st_c[c, cv2.CC_STAT_AREA]
+        keep[c] = seed_count[c] >= 0.05 * area and area >= 0.1 * biggest
+    return np.where(keep[lab_c], 255, 0).astype(np.uint8)
+
+
 def capture(img_bgr: np.ndarray, min_area_frac: float = 0.0005, normalise: bool = True,
             mat_scale: float = 2.0, out_scale: float = 1.0, max_side: int = 7000,
             max_pieces: int = 150, work_side: int = 1800) -> tuple[list[Piece], CaptureReport]:
@@ -346,30 +427,62 @@ def capture(img_bgr: np.ndarray, min_area_frac: float = 0.0005, normalise: bool 
     shrink = (lambda im: cv2.resize(im, (max(1, int(im.shape[1] * k)), max(1, int(im.shape[0] * k))),
                                     interpolation=cv2.INTER_AREA)) if k < 1 else (lambda im: im)
     small0 = shrink(full)
-    m0 = paper_mask(small0)
-    paper_frac = float((m0 > 0).mean())
-    # On a dark background most of the photo is background, so its median is dark.
-    median_L = float(np.median(lightness(small0)))
-    del small0
-    if paper_frac > 0.6 or median_L > 150:
+    L0 = lightness(small0)
+    # Light estimate for flat-fielding: only the clearly white pixels (paper).  Using a
+    # looser mask lets bright *coloured* background into the estimate, and dividing by it
+    # tints the paper next to it, which then no longer looks like paper.
+    m0 = np.where(L0 > max(140.0, 0.85 * float(np.percentile(L0, 99.5))), 255, 0).astype(np.uint8)
+    # Light background: most of the photo is genuinely white (whiteness well above a
+    # coloured or dark surface), so pieces can't stand out from it.
+    white_frac = float((L0 > 175).mean())
+    del small0, L0
+    if white_frac > 0.6:
         raise CaptureError(
-            f"The background looks light ({paper_frac:.0%} of the photo reads as paper), so the pieces "
+            f"The background looks light ({white_frac:.0%} of the photo is white), so the pieces "
             "can't be told apart from it. Lay them on something dark (a dark cloth, a black bag, or the "
             "printable capture mat) and photograph them from above.")
     full = flat_field(full, m0)
     del m0
     small = shrink(full)
     level, _ = cv2.threshold(lightness(small), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mask = paper_mask(small, level)
-    labels = split_touching(mask, rep, int(min_area_frac * mask.size))
-    del mask, small
+    outline_level = level
+    min_area = int(min_area_frac * small.shape[0] * small.shape[1])
+    # First the plain segmentation (Otsu), which is the most accurate on the intended
+    # setup: pieces on a dark, plain surface.  Only if that clearly fails (one giant
+    # region, or a cloud of fragments: a bright or busy background) use the strict one.
+    labels = split_touching(paper_mask(small, level), rep, min_area)
+    if _looks_wrong(labels, max_pieces):
+        strict = _strict_paper_mask(small, level)
+        labels_s = split_touching(strict, rep, min_area)
+        del strict
+        if not _looks_wrong(labels_s, max_pieces) or labels_s.max() >= 1:
+            labels = labels_s
+            outline_level = max(level, 140.0, 0.75 * float(np.percentile(lightness(small), 99.5)))
+            rep.notes.append("busy or colourful background: used the strict paper threshold")
+    refine = True   # recompute each piece's outline on the full-resolution crop
+    if labels.max() >= 1:
+        areas = np.bincount(labels.ravel())[1:]
+        if areas.max() > 0.22 * labels.size and (labels.max() <= 2 or areas.max() > 0.6 * areas.sum()):
+            # One big white region: pieces laid touching or overlapping.  Try cutting it
+            # along the tears before giving up.
+            from .tears import split_along_tears
+            cut = split_along_tears(small, notes=rep.notes)
+            if cut is None or cut.max() < 2:
+                raise CaptureError(
+                    f"Found one large connected region covering {areas.max() / labels.size:.0%} of the photo "
+                    "instead of separate pieces, and couldn't find the tear lines inside it. Usually the "
+                    "pieces overlap a lot (or the page isn't torn yet). Lay the pieces flat with a small gap "
+                    "between them, not overlapping, on a plain dark surface, and photograph from directly above.")
+            labels = cut
+            refine = False   # the cut outlines are the pieces; a fresh threshold would re-merge them
+    del small
     n_found = int(labels.max())
     if n_found > max_pieces:
         raise CaptureError(
             f"Found {n_found} separate fragments, far more than a shredded page has. The background is "
             "probably patterned or cluttered: lay the pieces on a plain, dark surface and try again.")
-    pieces = []
     H, W = full.shape[:2]
+    regions = []
     for lab_id in range(1, n_found + 1):
         ys, xs = np.nonzero(labels == lab_id)
         if len(ys) == 0:
@@ -381,15 +494,36 @@ def capture(img_bgr: np.ndarray, min_area_frac: float = 0.0005, normalise: bool 
         # this piece's own label, upsampled and slightly dilated, keeps neighbours out
         own = (labels[int(y0 * k):int(np.ceil(y1 * k)), int(x0 * k):int(np.ceil(x1 * k))] == lab_id).astype(np.uint8)
         own = cv2.resize(own, (x1 - x0, y1 - y0), interpolation=cv2.INTER_NEAREST)
-        own = cv2.dilate(own, np.ones((5, 5), np.uint8), iterations=max(1, int(round(1 / k))))
-        region = (paper_mask(crop, level) > 0) & (own > 0)
+        if refine:
+            own = cv2.dilate(own, np.ones((5, 5), np.uint8), iterations=max(1, int(round(1 / k))))
+            region = (paper_mask(crop, outline_level) > 0) & (own > 0)
+        else:
+            # smooth the upsampled outline (it was found at reduced resolution)
+            region = cv2.GaussianBlur(own.astype(np.float32), (0, 0), max(1.0, 0.5 / k)) > 0.5
         if region.sum() < 50:
             continue
-        p = extract_piece(crop, region, f"c{len(pieces):03d}")
+        regions.append((x0, y0, x1, y1, region))
+    # Shredded or hand-torn?  Decide over the whole set, not piece by piece: a single
+    # shredder strip can look a little ragged (a frayed corner, a fold) and a single torn
+    # strip can happen to be fairly straight.  Shredder sets have a median well under a
+    # pixel; torn sets several pixels.
+    rag = [edge_raggedness(r[4]) for r in regions if r[4].shape[0] > 2.5 * r[4].shape[1]]
+    torn = bool(rag) and float(np.median(rag)) > TORN_RAGGEDNESS
+    if torn:
+        rep.notes.append(f"hand-torn edges (median raggedness {np.median(rag):.1f}px): edges kept as they are")
+    pieces = []
+    for x0, y0, x1, y1, region in regions:
+        # pieces cut out of a touching layout keep their pose: the layout is the evidence
+        p = extract_piece(full[y0:y1, x0:x1], region, f"c{len(pieces):03d}", repair=not torn and refine,
+                          deskew=refine)
+        if not refine:
+            ox, oy = p.meta["origin"]
+            p.meta["layout_xy"] = [int(x0 + ox), int(y0 + oy)]
         mo = cv2.moments(region.astype(np.uint8), binaryImage=True)
         p.meta["centre"] = [float(x0 + mo["m10"] / mo["m00"]), float(y0 + mo["m01"] / mo["m00"])]
         p.meta["source_bbox"] = [x0, y0, x1, y1]
         pieces.append(p)
+    del regions
     del labels
     pieces.sort(key=lambda p: p.meta["centre"][0])
     for i, p in enumerate(pieces):
@@ -401,7 +535,9 @@ def capture(img_bgr: np.ndarray, min_area_frac: float = 0.0005, normalise: bool 
                                interpolation=cv2.INTER_AREA)
             img_s[..., 3] = np.where(img_s[..., 3] > 127, 255, 0)
             p.image = img_s
-    if normalise:
-        pieces = normalise_heights(pieces)
+    if not refine:
+        rep.layout = {p.id: [int(round(v * out_scale)) for v in p.meta["layout_xy"]] for p in pieces}
+    if normalise and not torn and refine:
+        pieces = normalise_heights(pieces)  # strips only: never stretch torn outlines
     rep.n_pieces = len(pieces)
     return pieces, rep

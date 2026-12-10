@@ -227,6 +227,7 @@ def _capture_photo(job: Job, path: Path) -> None:
     from reassemble.capture.pipeline import capture
 
     _emit(job, {"stage": "segmenting photo"})
+    job.extra.pop("layout", None)
     img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise UserFacingError("Could not read the uploaded image. Please upload a JPG or PNG.")
@@ -239,6 +240,8 @@ def _capture_photo(job: Job, path: Path) -> None:
         save_rgba(job.folder / "pieces" / f"{p.id}.png", p.image)
     job.extra["capture"] = {"pieces": rep.n_pieces, "markers": rep.markers_found,
                             "rectified": rep.rectified, "notes": rep.notes}
+    if rep.layout:
+        job.extra["layout"] = rep.layout
     _emit(job, {"stage": f"found {rep.n_pieces} pieces"
                          + (" (perspective corrected with the mat)" if rep.rectified else "")})
 
@@ -269,6 +272,18 @@ def _run_solve(job: Job, opts: SolveOptions) -> None:
                 "dark background (ideally the printable capture mat).")
         kind = (truth or {}).get("kind")
         job.shape = {"crosscut": "grid", "torn": "torn"}.get(kind) or detect_shape(pieces)
+        layout = job.extra.get("layout")
+        if layout and all(p.id in layout for p in pieces):
+            # touching/overlapping pieces cut apart along the tears: keep them as laid
+            from reassemble.pipeline import layout_reconstruction
+            job.shape = "torn"
+            rec = layout_reconstruction(pieces, layout)
+            job.pieces = {p.id: p for p in pieces}
+            d = rec.to_dict()
+            d["doc"], d["pieces"] = 0, [p.id for p in pieces]
+            job.documents = [d]
+            _finish(job)
+            return
         if job.shape != "strip":
             rec = solve_grid_pieces(pieces, truth.get("rows") if truth else None,
                                     truth.get("cols") if truth else None) if job.shape == "grid" \

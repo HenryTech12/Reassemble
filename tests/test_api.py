@@ -135,3 +135,23 @@ def test_old_jobs_are_evicted_and_reload_on_demand(client, monkeypatch):
     r = client.post(f"/api/jobs/{ids[0]}/order", json={"doc": 0, "order": order[::-1]})
     assert r.status_code == 200  # edits work after reload
     assert client.get(f"/api/jobs/{ids[0]}/pieces/{order[0]}.png").status_code == 200
+
+
+def test_real_photo_of_overlapping_torn_strips_end_to_end(client):
+    """The user's own photo (six hand-torn strips, touching/overlapping, on a notebook
+    cover) through the whole API: it must finish, keep the strips in the order laid, and
+    render."""
+    from pathlib import Path
+    data = (Path(__file__).parent / "fixtures" / "torn_strips_overlapping.jpg").read_bytes()
+    jid = client.post("/api/jobs", files=[("files", ("photo.jpg", data, "image/jpeg"))],
+                      data={"mode": "pieces", "scorer": "handcrafted"}).json()["id"]
+    s = wait(client, jid, timeout=180)
+    assert s["status"] == "done", s["error"]
+    doc = s["documents"][0]
+    assert doc["method"] == "as-laid"
+    assert doc["order"] == [f"c{i:03d}" for i in range(6)]
+    r = client.get(f"/api/jobs/{jid}/render/0.png")
+    assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
+    import os
+    if os.environ.get("SAVE_RENDER"):
+        Path(os.environ["SAVE_RENDER"]).write_bytes(r.content)

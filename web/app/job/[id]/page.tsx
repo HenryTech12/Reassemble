@@ -213,6 +213,9 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           {busy && <span className="text-[#ffd166] blink">{busy.toUpperCase()}…</span>}
           {err && <span className="text-[#ff6b6b] truncate max-w-md">{err}</span>}
         </div>
+        {typeof doc?.extra?.note === "string" && (
+          <div className="px-2 pb-1 text-[11.5px] text-[#ffd166]">NOTE: {doc.extra.note as string}</div>
+        )}
       </div>
 
       <div className="grid gap-3 lg:grid-cols-[190px_minmax(0,1fr)_280px]">
