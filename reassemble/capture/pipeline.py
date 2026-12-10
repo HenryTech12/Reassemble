@@ -63,6 +63,16 @@ def rectify(img_bgr: np.ndarray, report: CaptureReport, scale: float = 2.0) -> n
     if len(found) < 3:
         report.notes.append("fewer than 3 mat markers found: no perspective correction")
         return img_bgr
+    # Never upsample beyond the photo's own resolution: that costs memory (4x the pixels
+    # at 2x) without adding detail.  Native scale = marker spacing in the photo divided by
+    # marker spacing on the mat.
+    ref1 = marker_corners_mat(1.0)
+    ks = sorted(found)
+    a, b = ks[0], ks[-1]
+    native = float(np.linalg.norm(found[a].mean(0) - found[b].mean(0)) /
+                   max(np.linalg.norm(ref1[a].mean(0) - ref1[b].mean(0)), 1e-6))
+    scale = float(np.clip(min(scale, native * 1.05), 0.6, scale))
+    report.notes.append(f"rectified at mat scale {scale:.2f}")
     ref = marker_corners_mat(scale)
     src = np.concatenate([found[k] for k in sorted(found)]).astype(np.float32)
     dst = np.concatenate([ref[k] for k in sorted(found)]).astype(np.float32)
@@ -92,26 +102,36 @@ def paper_mask(img_bgr: np.ndarray) -> np.ndarray:
     return m | cv2.bitwise_not(filled)
 
 
-def flat_field(img_bgr: np.ndarray, mask: np.ndarray, down: int = 16) -> np.ndarray:
+def flat_field(img_bgr: np.ndarray, mask: np.ndarray, down: int = 16, rows: int = 256) -> np.ndarray:
     """Divide out uneven lighting, estimated on the paper itself.
 
     Paper is (roughly) uniformly white, so a heavy blur of the image *restricted to paper
     pixels* (normalised convolution) is an estimate of the light falling on each point.
     The light field is smooth by definition, so we estimate it on a ``down``-times smaller
-    image and upsample: same result, ~250x faster than blurring at full resolution.
+    image, and apply it in bands of ``rows`` rows so no full-size float copy of the photo
+    is ever made (that alone needed ~400 MB on a phone photo).
     """
     h, w = img_bgr.shape[:2]
-    small = cv2.resize(img_bgr, (max(1, w // down), max(1, h // down)), interpolation=cv2.INTER_AREA).astype(np.float32)
-    m = cv2.resize((mask > 0).astype(np.float32), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA)
+    sw, sh = max(1, w // down), max(1, h // down)
+    small = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    m = cv2.resize((mask > 0).astype(np.uint8), (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
     m = (m > 0.9).astype(np.float32)
-    s = max(small.shape[:2]) / 12
-    num = cv2.GaussianBlur(small * m[..., None], (0, 0), s)
-    den = cv2.GaussianBlur(m, (0, 0), s)[..., None]
-    light = cv2.resize(num / np.maximum(den, 1e-3), (w, h), interpolation=cv2.INTER_LINEAR)
-    f = img_bgr.astype(np.float32)
-    target = np.median(f[mask > 0], axis=0) if (mask > 0).any() else 230
-    out = f * (target / np.maximum(light, 1.0))
-    return np.clip(out, 0, 255).astype(np.uint8)
+    sig = max(sh, sw) / 12
+    num = cv2.GaussianBlur(small * m[..., None], (0, 0), sig)
+    den = cv2.GaussianBlur(m, (0, 0), sig)[..., None]
+    light_small = num / np.maximum(den, 1e-3)
+    target = (light_small[m > 0].mean(0) if m.any() else np.full(3, 230.0)).astype(np.float32)
+    gain_small = target / np.maximum(light_small, 1.0)
+    out = np.empty_like(img_bgr)
+    for y0 in range(0, h, rows):
+        y1 = min(h, y0 + rows)
+        # gain for this band, interpolated from the small map
+        ys = (np.arange(y0, y1, dtype=np.float32) + 0.5) / h * sh - 0.5
+        band_gain = cv2.resize(gain_small, (w, sh), interpolation=cv2.INTER_LINEAR)  # (sh, w, 3)
+        g = cv2.remap(band_gain, np.zeros((y1 - y0, w), np.float32) + np.arange(w, dtype=np.float32)[None],
+                      np.repeat(ys[:, None], w, 1), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        out[y0:y1] = np.clip(img_bgr[y0:y1].astype(np.float32) * g, 0, 255).astype(np.uint8)
+    return out
 
 
 def _cores_side_by_side(comp: np.ndarray, markers: np.ndarray, nm: int, half_width: float) -> bool:
@@ -271,8 +291,10 @@ def capture(img_bgr: np.ndarray, min_area_frac: float = 0.0005, normalise: bool 
     ~100 dpi the learned matcher was trained on)."""
     rep = CaptureReport()
     img = rectify(img_bgr, rep, mat_scale)
+    del img_bgr
     m0 = paper_mask(img)
     img = flat_field(img, m0)
+    del m0
     mask = paper_mask(img)
     labels = split_touching(mask, rep, int(min_area_frac * mask.size))
     pieces = []
