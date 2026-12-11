@@ -34,6 +34,9 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
   const [state, setState] = useState<JobState | null>(null);
   const [tab, setTab] = useState(0);
   const [heatmap, setHeatmap] = useState(true);
+  // "page": the restored page (pieces merged, gaps filled, cleaned like a scan);
+  // "pieces": the editable/inspectable pieces view
+  const [view, setView] = useState<"page" | "pieces">("page");
   const [playKey, setPlayKey] = useState(0);
   const [phase, setPhase] = useState<Phase>("extract");
   const [focus, setFocus] = useState<string | null>(null);
@@ -239,7 +242,8 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           <button className="bar-btn" disabled={!redo.length || !editable} onClick={() => restore(redo, setRedo, setUndo)}>↷ Redo</button>
           <button className="bar-btn" disabled={state.status !== "done" || state.shape !== "strip" || !!busy} onClick={loadOcr}>Extract text (OCR)</button>
           <div className="caption px-1 pt-1">Export</div>
-          <a className="bar-btn leading-[20px]" href={`${API}/api/jobs/${id}/render/${tab}.png`} target="_blank" rel="noreferrer">Download PNG</a>
+          <a className="bar-btn leading-[20px]" href={`${API}/api/jobs/${id}/render/${tab}.png?view=page`} target="_blank" rel="noreferrer">Download restored page</a>
+          <a className="bar-btn leading-[20px]" href={`${API}/api/jobs/${id}/render/${tab}.png?view=pieces`} target="_blank" rel="noreferrer">Download pieces view</a>
           {state.shape === "strip" && <a className="bar-btn leading-[20px]" href={`${API}/api/jobs/${id}/replay.gif?doc=${tab}`} target="_blank" rel="noreferrer">Export replay GIF</a>}
           <button className="bar-btn" onClick={() => navigator.clipboard?.writeText(window.location.href)}>Copy share link</button>
           <a className="bar-btn leading-[20px]" href="/">New intake</a>
@@ -266,7 +270,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
             <RestorationSequence jobId={id} sizes={state.pieces} running={running} stage={lastStage}
               solvedOrder={state.status === "done" && doc ? doc.order : null} playKey={playKey}
               onPhase={setPhase} onFocus={setFocus} height={wide ? 560 : 380} />
-          ) : doc && state.shape === "strip" ? (
+          ) : doc && state.shape === "strip" && view === "pieces" ? (
             <div className="pane p-2 overflow-hidden">
               <StripBoard jobId={id} doc={doc} sizes={state.pieces} heatmap={heatmap} editable={!!editable}
                 replayKey={0} cursors={myCursors} remoteDrags={Object.values(drags).filter((d) => d.client !== clientId.current)}
@@ -276,10 +280,18 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           ) : (
             <div className="pane p-2 grid place-items-center">
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img alt="reconstruction" className="max-h-[75vh]" src={`${API}/api/jobs/${id}/render/${tab}.png?v=${state.seq}`} />
+              <img alt="reconstruction" className="max-h-[75vh] bg-white" src={`${API}/api/jobs/${id}/render/${tab}.png?view=${view}&v=${state.seq}`} />
             </div>
           )}
-          {phase === "done" && editable && (
+          {!showSequence && state.status === "done" && doc && (
+            <div className="flex gap-1 px-1 pt-1.5">
+              <button className={`bar-btn ${view === "page" ? "on" : ""}`} onClick={() => setView("page")}>Restored page</button>
+              <button className={`bar-btn ${view === "pieces" ? "on" : ""}`} onClick={() => setView("pieces")}>
+                {state.shape === "strip" ? "Pieces (edit)" : "Pieces"}
+              </button>
+            </div>
+          )}
+          {phase === "done" && editable && view === "pieces" && (
             <p className="text-[11px] text-[#c9d0d8] px-1 pt-1.5">
               Drag strips to reorder. Click a seam to lock it (the solver keeps it) or split it (never join these two);
               everything else is re-solved around your decision. Ctrl+Z / Ctrl+Shift+Z: undo / redo.

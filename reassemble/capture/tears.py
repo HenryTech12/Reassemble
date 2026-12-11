@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 WORK = 900  # px, long side of the image the seams are searched on
+PAPER_R = 0.6  # paper = at least this fraction of the local paper brightness
 
 
 def relative_whiteness(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -65,7 +66,7 @@ def split_along_tears(img_bgr: np.ndarray, max_seams: int = 12, min_evidence: fl
     k = WORK / max(H0, W0)
     small = cv2.resize(img_bgr, (max(1, int(W0 * k)), max(1, int(H0 * k))), interpolation=cv2.INTER_AREA)
     W, R = relative_whiteness(small)
-    paper = (R > 0.8) & (W > 0.5 * np.percentile(W, 99.5))
+    paper = (R > PAPER_R) & (W > 0.5 * np.percentile(W, 99.5))
     paper = cv2.morphologyEx(paper.astype(np.uint8), cv2.MORPH_OPEN,
                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
     n, lab, st, _ = cv2.connectedComponentsWithStats(paper.astype(np.uint8))

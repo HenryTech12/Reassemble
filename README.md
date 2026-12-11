@@ -471,6 +471,14 @@ things were added for it (`tests/fixtures/torn_strips_overlapping.jpg` is now a 
   order the strips were laid in (method `as-laid`, with a note in the UI), and the editor
   can still reorder it.
 
+**The restored page.** The final output is one new page image, not pieces on a dark
+background (`reassemble/render/merge.py`, the default view for torn results and
+"Download restored page" for every result). Neighbouring pieces are slid together, the
+gaps left between them are inpainted from the surrounding paper, lighting is evened out so
+paper is white and ink keeps its colour, and (for photographed torn pieces) remnants of
+the background stuck to the edges are removed. It can't bring back writing that was
+hidden under another piece in the photo; those spots become blank paper.
+
 What I learned debugging this: **resolution matters more than anything**. At the
 generator's 100 dpi, letter strokes are about 2 px wide, and any real capture loses about
 1 px at each cut, so accuracy collapsed to about 0.1. Capturing at 2× (still below a

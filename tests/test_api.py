@@ -85,6 +85,13 @@ def test_upload_pieces(client, tmp_path):
     jid = client.post("/api/jobs", files=files, data={"mode": "pieces", "scorer": "handcrafted"}).json()["id"]
     s = wait(client, jid)
     assert s["status"] == "done" and len(s["pieces"]) == 6
+    # the restored page: one clean image, about the page's size, mostly white paper
+    import numpy as np
+    r = client.get(f"/api/jobs/{jid}/render/0.png?view=page")
+    assert r.status_code == 200
+    im = np.array(Image.open(io.BytesIO(r.content)).convert("L"))
+    assert abs(im.shape[1] - page.shape[1]) < 0.1 * page.shape[1]
+    assert (im > 200).mean() > 0.7
 
 
 def test_single_photo_upload_is_segmented_whatever_the_mode(client):
@@ -150,8 +157,16 @@ def test_real_photo_of_overlapping_torn_strips_end_to_end(client):
     doc = s["documents"][0]
     assert doc["method"] == "as-laid"
     assert doc["order"] == [f"c{i:03d}" for i in range(6)]
-    r = client.get(f"/api/jobs/{jid}/render/0.png")
+    r = client.get(f"/api/jobs/{jid}/render/0.png")   # torn: the merged page by default
     assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
+    import io
+    import numpy as np
+    from PIL import Image
+    im = np.array(Image.open(io.BytesIO(r.content)).convert("RGB"))
+    # one page: white paper, no dark background or dark gaps left between the strips
+    assert (im.min(axis=2) > 200).mean() > 0.85
+    assert (im.max(axis=2) < 60).mean() < 0.002
+    assert client.get(f"/api/jobs/{jid}/render/0.png?view=pieces").status_code == 200
     import os
     if os.environ.get("SAVE_RENDER"):
         Path(os.environ["SAVE_RENDER"]).write_bytes(r.content)

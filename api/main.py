@@ -435,11 +435,19 @@ def _doc_rec(job: Job, doc: int) -> Reconstruction:
 
 
 @app.get("/api/jobs/{job_id}/render/{doc}.png")
-def render_png(job_id: str, doc: int, heatmap: bool = False) -> Response:
+def render_png(job_id: str, doc: int, heatmap: bool = False, view: str | None = None) -> Response:
+    """``view=page``: the restored page (pieces merged, gaps filled, cleaned like a scan);
+    ``view=pieces``: the pieces as placed, on a dark background.  Torn results default
+    to the page, strips and grids to the pieces view (the editor works on that)."""
     from reassemble.render.compose import render_grid, render_strips
     job = get_job(job_id)
     rec = _doc_rec(job, doc)
-    if job.shape == "grid":
+    if view is None:
+        view = "page" if job.shape == "torn" and not heatmap else "pieces"
+    if view == "page":
+        from reassemble.render.merge import page_image
+        img = page_image(job.pieces, job.shape, job.documents[doc])
+    elif job.shape == "grid":
         img = render_grid(job.pieces, rec.grid)
     elif job.shape == "torn":
         from reassemble.solve.torn import TornResult, render_torn
