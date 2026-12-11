@@ -167,6 +167,11 @@ def test_real_photo_of_overlapping_torn_strips_end_to_end(client):
     assert (im.min(axis=2) > 200).mean() > 0.85
     assert (im.max(axis=2) < 60).mean() < 0.002
     assert client.get(f"/api/jobs/{jid}/render/0.png?view=pieces").status_code == 200
+    # renders are cached per edit, so repeated requests (phone + desktop) don't rebuild
+    again = client.get(f"/api/jobs/{jid}/render/0.png")
+    assert again.content == r.content
+    from api.main import JOBS
+    assert list(JOBS[jid].folder.glob("render_0_*_page_0.png"))
     import os
     if os.environ.get("SAVE_RENDER"):
         Path(os.environ["SAVE_RENDER"]).write_bytes(r.content)

@@ -24,6 +24,28 @@ from PIL import Image
 
 from ..model import Piece
 
+# Longest side of the merged page.  Every step below works on full-page float images;
+# a 4000 px photo made that cost hundreds of MB, which crashed the 512 MB server.  1800
+# px is still a sharp page on screen and in print at A5/A4 width.
+MAX_PAGE_SIDE = 1800
+
+
+def _shrink(pieces: list[Piece], positions: list[tuple[int, int]], max_side: int
+            ) -> tuple[list[Piece], list[tuple[int, int]]]:
+    """Scale pieces and positions down together so the page fits in ``max_side``."""
+    W = max(x + p.width for p, (x, _) in zip(pieces, positions)) - min(x for x, _ in positions)
+    H = max(y + p.height for p, (_, y) in zip(pieces, positions)) - min(y for _, y in positions)
+    s = max_side / max(W, H)
+    if s >= 1:
+        return pieces, positions
+    out = []
+    for p in pieces:
+        w, h = max(1, round(p.width * s)), max(1, round(p.height * s))
+        img = cv2.resize(p.image, (w, h), interpolation=cv2.INTER_AREA)
+        img[..., 3] = np.where(img[..., 3] >= 128, 255, 0)   # keep the mask crisp
+        out.append(Piece(p.id, img, meta=p.meta))
+    return out, [(round(x * s), round(y * s)) for x, y in positions]
+
 
 def close_gaps(pieces: list[Piece], positions: list[tuple[int, int]], percentile: float = 10.0
                ) -> list[tuple[int, int]]:
@@ -95,6 +117,7 @@ def merge_page(pieces: list[Piece], positions: list[tuple[int, int]], close: boo
     ``clean`` evens out the lighting and whitens paper and surroundings; ``scrub`` also
     removes background remnants stuck to the pieces' edges (photographed torn pieces;
     shredder strips have clean cut edges and printed text right up to them)."""
+    pieces, positions = _shrink(pieces, positions, MAX_PAGE_SIDE)
     if close:
         positions = close_gaps(pieces, positions)
     x0 = min(x for x, _ in positions)

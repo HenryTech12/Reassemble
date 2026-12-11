@@ -180,6 +180,10 @@ MAX_LIVE_JOBS = 1     # jobs that keep their full in-memory data (pieces, featur
 # One heavy job at a time: two photo jobs in parallel would double peak memory, which a
 # 512 MB instance cannot afford.  Others wait in line (their page shows "queued").
 SOLVE_SLOT = threading.Semaphore(1)
+# Page renders are heavy too (several full-page images); run one at a time, and keep the
+# PNG on disk so the phone, the desktop and link previews asking at once don't each
+# rebuild it.  Two parallel renders after a capture restarted the server once.
+RENDER_SLOT = threading.Lock()
 MAX_JOBS = 30         # jobs remembered at all; older ones are forgotten
 
 
@@ -439,11 +443,30 @@ def render_png(job_id: str, doc: int, heatmap: bool = False, view: str | None = 
     """``view=page``: the restored page (pieces merged, gaps filled, cleaned like a scan);
     ``view=pieces``: the pieces as placed, on a dark background.  Torn results default
     to the page, strips and grids to the pieces view (the editor works on that)."""
-    from reassemble.render.compose import render_grid, render_strips
     job = get_job(job_id)
     rec = _doc_rec(job, doc)
     if view is None:
         view = "page" if job.shape == "torn" and not heatmap else "pieces"
+    cache = job.folder / f"render_{doc}_{job.seq}_{view}_{int(heatmap)}.png"
+    if cache.exists():
+        return Response(cache.read_bytes(), media_type="image/png")
+    with RENDER_SLOT:
+        if cache.exists():     # another request built it while this one waited
+            return Response(cache.read_bytes(), media_type="image/png")
+        data = _render_png_bytes(job, doc, rec, view, heatmap)
+        try:
+            for stale in job.folder.glob(f"render_{doc}_*.png"):
+                if not stale.name.startswith(f"render_{doc}_{job.seq}_"):
+                    stale.unlink(missing_ok=True)
+            cache.write_bytes(data)
+        except OSError:
+            pass
+    _release_memory()
+    return Response(data, media_type="image/png")
+
+
+def _render_png_bytes(job: Job, doc: int, rec, view: str, heatmap: bool) -> bytes:
+    from reassemble.render.compose import render_grid, render_strips
     if view == "page":
         from reassemble.render.merge import page_image
         img = page_image(job.pieces, job.shape, job.documents[doc])
@@ -458,7 +481,7 @@ def render_png(job_id: str, doc: int, heatmap: bool = False, view: str | None = 
         img = render_strips(job.pieces, rec, heatmap=heatmap)
     buf = io.BytesIO()
     img.save(buf, "PNG")
-    return Response(buf.getvalue(), media_type="image/png")
+    return buf.getvalue()
 
 
 @app.get("/api/jobs/{job_id}/replay.gif")
