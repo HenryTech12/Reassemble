@@ -418,10 +418,10 @@ function RewritePanel({ jobId, doc, version }: { jobId: string; doc: number; ver
 
   return (
     <div className="pane p-2 space-y-2">
-      <div className="text-[11px] text-[#c9d0d8]">
+      <div className="text-[12px] text-[#2b3440] font-semibold">
         {reading ? "Reading the page…" : info?.engine ? `Read with: ${info.engine}` : "No text reader on the server: type the text."}
       </div>
-      {info?.note && <p className="text-[11px] text-[#ffd166]">{info.note}</p>}
+      {info?.note && <p className="text-[12px] text-[#7a4b00] bg-[#fff4d6] border border-[#e0c27a] px-2 py-1">{info.note}</p>}
       <textarea className="w-full min-h-[120px] p-2 text-[14px] text-black bg-white font-mono" value={text}
         placeholder="The text of the page. Fix any words the reader got wrong or couldn't see."
         onChange={(e) => setText(e.target.value)} />
@@ -430,14 +430,14 @@ function RewritePanel({ jobId, doc, version }: { jobId: string; doc: number; ver
         <button className="bar-btn" disabled={drawing || !text.trim()} onClick={draw}>{drawing ? "Writing…" : "Write new page"}</button>
         {img && <a className="bar-btn leading-[20px]" href={img} download="rewritten_page.png">Download new page</a>}
       </div>
-      {error && <p className="text-[12px] text-[#ff8a8a]">{error}</p>}
+      {error && <p className="text-[12px] text-[#a3161b] font-semibold">{error}</p>}
       {img && (
         <div className="grid place-items-center">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img alt="rewritten page" className="max-h-[70vh] bg-white" src={img} />
         </div>
       )}
-      <p className="text-[10px] text-[#9aa3ad]">
+      <p className="text-[11px] text-[#4a5563]">
         The new page is a clean copy in a generic handwriting font. It does not imitate anyone&apos;s own handwriting.
       </p>
     </div>
