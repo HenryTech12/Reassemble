@@ -289,6 +289,27 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fetch_trocr(args: argparse.Namespace) -> int:
+    """Download the small handwriting reader (TrOCR, quantised ONNX, ~60 MB) into
+    models/trocr/.  Free and open (MIT licence); nothing is sent anywhere at run time."""
+    import urllib.request
+    from .verify.handwriting import DECODER, ENCODER, MODEL_DIR, TOKENIZER
+    base = f"https://huggingface.co/{args.repo}/resolve/main/"
+    files = {ENCODER: f"onnx/{ENCODER}", DECODER: f"onnx/{DECODER}", TOKENIZER: TOKENIZER,
+             "config.json": "config.json", "generation_config.json": "generation_config.json"}
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    for name, remote in files.items():
+        dest = MODEL_DIR / name
+        if dest.exists() and dest.stat().st_size > 0:
+            continue
+        print("downloading", remote)
+        tmp = dest.with_suffix(".part")
+        urllib.request.urlretrieve(base + remote, tmp)
+        tmp.rename(dest)
+    print("handwriting reader ready in", MODEL_DIR)
+    return 0
+
+
 def cmd_archive(args: argparse.Namespace) -> int:
     from .product.archive import process_archive
     r = process_archive(args.input, args.out)
@@ -336,6 +357,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("input", help="directory of bins (case folders or photos)")
     s.add_argument("--out", default="result/archive")
     s.set_defaults(func=cmd_archive)
+
+    s = sub.add_parser("fetch-trocr", help="download the small handwriting reader (ONNX) into models/trocr")
+    s.add_argument("--repo", default="Xenova/trocr-small-handwritten")
+    s.set_defaults(func=cmd_fetch_trocr)
 
     s = sub.add_parser("mat", help="write the printable capture-mat PDF")
     s.add_argument("--out", default="assets/capture_mat.pdf")

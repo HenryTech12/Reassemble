@@ -36,7 +36,8 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
   const [heatmap, setHeatmap] = useState(true);
   // "page": the restored page (pieces merged, gaps filled, cleaned like a scan);
   // "pieces": the editable/inspectable pieces view
-  const [view, setView] = useState<"page" | "pieces">("page");
+  // "rewrite": the text read off the page, checked by the person, written out on a new page
+  const [view, setView] = useState<"page" | "pieces" | "rewrite">("page");
   const [playKey, setPlayKey] = useState(0);
   const [phase, setPhase] = useState<Phase>("extract");
   const [focus, setFocus] = useState<string | null>(null);
@@ -277,6 +278,8 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
                 selected={selected} onSelect={setSelected} onReorder={reorder} onJoin={joinAction}
                 onCursor={sendCursor} onDrag={sendDrag} version={state.seq} />
             </div>
+          ) : doc && view === "rewrite" ? (
+            <RewritePanel jobId={id} doc={tab} version={state.seq} />
           ) : (
             <div className="pane p-2 grid place-items-center">
               {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -289,6 +292,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
               <button className={`bar-btn ${view === "pieces" ? "on" : ""}`} onClick={() => setView("pieces")}>
                 {state.shape === "strip" ? "Pieces (edit)" : "Pieces"}
               </button>
+              <button className={`bar-btn ${view === "rewrite" ? "on" : ""}`} onClick={() => setView("rewrite")}>Rewrite page</button>
             </div>
           )}
           {phase === "done" && editable && view === "pieces" && (
@@ -371,6 +375,71 @@ function ZoomInset({ jobId, pid, size, live }: { jobId: string; pid: string | nu
       )}
       <div className="absolute left-1 bottom-1 text-[10px] bg-black/70 text-white px-1">{pid ? `SECTION ${pid.toUpperCase()} · 4×` : "ZOOM 4×"}</div>
       <style>{`@keyframes pan { from { transform: translate(-50%, 0); } to { transform: translate(-50%, calc(-100% + 210px)); } }`}</style>
+    </div>
+  );
+}
+
+/** Read the text off the restored page, let the person correct it, and write it out
+ *  again on a fresh handwritten page. */
+function RewritePanel({ jobId, doc, version }: { jobId: string; doc: number; version: number }) {
+  const [text, setText] = useState("");
+  const [info, setInfo] = useState<{ engine: string | null; note: string } | null>(null);
+  const [reading, setReading] = useState(false);
+  const [drawing, setDrawing] = useState(false);
+  const [img, setImg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const read = useCallback(async () => {
+    setReading(true); setError(null);
+    try {
+      const r = await fetch(`${API}/api/jobs/${jobId}/text?doc=${doc}`);
+      if (!r.ok) throw new Error(`reading failed (${r.status})`);
+      const j = await r.json();
+      setText(j.text || "");
+      setInfo({ engine: j.engine, note: j.note });
+    } catch (e) { setError(String((e as Error).message || e)); }
+    setReading(false);
+  }, [jobId, doc]);
+
+  useEffect(() => { read(); }, [read, version]);
+
+  const draw = async () => {
+    setDrawing(true); setError(null);
+    try {
+      const r = await fetch(`${API}/api/rewrite.png`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `drawing failed (${r.status})`);
+      const b = await r.blob();
+      setImg((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(b); });
+    } catch (e) { setError(String((e as Error).message || e)); }
+    setDrawing(false);
+  };
+
+  return (
+    <div className="pane p-2 space-y-2">
+      <div className="text-[11px] text-[#c9d0d8]">
+        {reading ? "Reading the page…" : info?.engine ? `Read with: ${info.engine}` : "No text reader on the server: type the text."}
+      </div>
+      {info?.note && <p className="text-[11px] text-[#ffd166]">{info.note}</p>}
+      <textarea className="w-full min-h-[120px] p-2 text-[14px] text-black bg-white font-mono" value={text}
+        placeholder="The text of the page. Fix any words the reader got wrong or couldn't see."
+        onChange={(e) => setText(e.target.value)} />
+      <div className="flex gap-1 flex-wrap">
+        <button className="bar-btn" disabled={reading} onClick={read}>Read again</button>
+        <button className="bar-btn" disabled={drawing || !text.trim()} onClick={draw}>{drawing ? "Writing…" : "Write new page"}</button>
+        {img && <a className="bar-btn leading-[20px]" href={img} download="rewritten_page.png">Download new page</a>}
+      </div>
+      {error && <p className="text-[12px] text-[#ff8a8a]">{error}</p>}
+      {img && (
+        <div className="grid place-items-center">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img alt="rewritten page" className="max-h-[70vh] bg-white" src={img} />
+        </div>
+      )}
+      <p className="text-[10px] text-[#9aa3ad]">
+        The new page is a clean copy in a generic handwriting font. It does not imitate anyone&apos;s own handwriting.
+      </p>
     </div>
   );
 }

@@ -583,6 +583,25 @@ reported and skipped; it doesn't stop the run.
   generator, every solver, the CNN (a training smoke test), capture, the API (via
   `TestClient`, including WebSockets), the audit/archive features and every CLI command.
 
+## Rewrite page: read the text, write a clean copy
+
+After a reconstruction, **Rewrite page** (in the preview) reads the words off the restored
+page and shows them in an editable box. Fix anything the reader got wrong or couldn't see,
+then **Write new page** draws a fresh page with that text: ruled notebook paper,
+ballpoint-blue ink, and a generic handwriting font (Caveat, SIL OFL) with small per-letter
+variations. It never imitates a particular person's handwriting.
+
+* **Printed text** is read with Tesseract (already on the server).
+* **Handwriting** needs a handwriting model. `python -m reassemble.cli fetch-trocr`
+  downloads TrOCR-small-handwritten as quantised ONNX (~60 MB, MIT licence) into
+  `models/trocr/`. It runs on the CPU with ONNX Runtime, with no PyTorch, and is used
+  automatically once present. *Not yet enabled on the Render deploy: its memory use on the
+  512 MB plan still has to be measured.*
+* **Limit:** nothing can read ink that isn't on the page. Writing hidden under another piece
+  in the photo, or torn away, is gone. On the overlapping-strips test photo, "they" and half
+  of "are" are hidden and "aren't" is split across two pieces. So the box is a draft for a
+  person to check, never presented as the final text.
+
 ## Known limitations (honest list)
 
 * **Blank strips** can't be ordered. They are placed at the margins, but which blank strip

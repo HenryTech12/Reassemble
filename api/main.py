@@ -507,6 +507,50 @@ def ocr(job_id: str, doc: int = 0, lang: str = "en") -> dict:
     return extract_text(img, lang)
 
 
+@app.get("/api/jobs/{job_id}/text")
+def read_text(job_id: str, doc: int = 0) -> dict:
+    """Read the words on the restored page (handwriting model if installed, else
+    Tesseract).  A draft for the person to check: torn-off or hidden writing can't be
+    read.  Cached per edit, like the renders."""
+    import json as _json
+    from reassemble.verify.handwriting import read_page
+    job = get_job(job_id)
+    _doc_rec(job, doc)
+    cache = job.folder / f"text_{doc}_{job.seq}.json"
+    if cache.exists():
+        return _json.loads(cache.read_text())
+    page = render_png(job_id, doc, view="page")          # cached PNG of the restored page
+    with RENDER_SLOT:
+        out = read_page(Image.open(io.BytesIO(page.body)))
+    try:
+        cache.write_text(_json.dumps(out))
+    except OSError:
+        pass
+    _release_memory()
+    return out
+
+
+class RewriteRequest(BaseModel):
+    text: str
+    seed: int = 3
+
+
+@app.post("/api/rewrite.png")
+def rewrite_png(req: RewriteRequest) -> Response:
+    """A fresh handwritten page with the given text (after the person has checked it)."""
+    from reassemble.render.rewrite import MAX_CHARS, rewrite_page
+    if not req.text.strip():
+        raise HTTPException(400, "type the text to write out first")
+    if len(req.text) > MAX_CHARS:
+        raise HTTPException(400, f"text is too long (max {MAX_CHARS} characters)")
+    with RENDER_SLOT:
+        img = rewrite_page(req.text, seed=req.seed)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return Response(buf.getvalue(), media_type="image/png",
+                    headers={"Content-Disposition": 'inline; filename="rewritten_page.png"'})
+
+
 class OrderEdit(BaseModel):
     doc: int = 0
     order: list[str | None]

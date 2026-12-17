@@ -8,5 +8,7 @@ pytesseract>=0.3.10  # optional; we call the tesseract CLI directly
 fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
+onnxruntime>=1.17   # handwriting reader (TrOCR ONNX); CPU, no PyTorch needed
+tokenizers>=0.15
 pytest>=8
 # torch is installed separately (CPU wheel) by `make setup`

@@ -175,3 +175,18 @@ def test_real_photo_of_overlapping_torn_strips_end_to_end(client):
     import os
     if os.environ.get("SAVE_RENDER"):
         Path(os.environ["SAVE_RENDER"]).write_bytes(r.content)
+
+
+def test_read_text_and_rewrite(client):
+    """Read the restored page (a draft for the person to check), then write checked text
+    out on a fresh page."""
+    jid = client.post("/api/jobs/sample", json={"sample": "letter_12", "scorer": "handcrafted"}).json()["id"]
+    assert wait(client, jid)["status"] == "done"
+    r = client.get(f"/api/jobs/{jid}/text")
+    assert r.status_code == 200
+    j = r.json()
+    assert set(j) >= {"text", "lines", "engine", "note"}
+    assert client.get(f"/api/jobs/{jid}/text").json() == j           # cached
+    r = client.post("/api/rewrite.png", json={"text": "Dogs are gentle species aren't they"})
+    assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
+    assert client.post("/api/rewrite.png", json={"text": "   "}).status_code == 400
