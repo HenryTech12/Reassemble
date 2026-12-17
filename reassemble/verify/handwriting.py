@@ -123,13 +123,15 @@ class TrOCR:
 
     def __init__(self, model_dir: Path = MODEL_DIR):
         import onnxruntime as ort
-        from tokenizers import Tokenizer
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1          # small instance; also keeps memory down
         so.enable_cpu_mem_arena = False
         self.enc = ort.InferenceSession(str(model_dir / ENCODER), so, providers=["CPUExecutionProvider"])
         self.dec = ort.InferenceSession(str(model_dir / DECODER), so, providers=["CPUExecutionProvider"])
-        self.tok = Tokenizer.from_file(str(model_dir / TOKENIZER))
+        # decoding is just a lookup: id -> SentencePiece piece ("▁" marks a space)
+        tj = json.loads((model_dir / TOKENIZER).read_text())
+        self.pieces = [p[0] if isinstance(p, list) else p for p in tj["model"]["vocab"]]
+        self.special = {a["id"] for a in tj.get("added_tokens", []) if a.get("special")}
         cfg = {}
         for name in ("generation_config.json", "config.json"):
             if (model_dir / name).exists():
@@ -148,22 +150,36 @@ class TrOCR:
         return a.transpose(2, 0, 1)[None]
 
     def read_line(self, crop: np.ndarray) -> str:
+        return self.read_line_conf(crop)[0]
+
+    def read_line_conf(self, crop: np.ndarray) -> tuple[str, float]:
+        """Text and confidence (geometric mean of the chosen tokens' probabilities).
+
+        The model always produces fluent English, even from a smudge, so a reading is
+        only trusted when the model itself was sure of it."""
         hidden = self.enc.run(None, {"pixel_values": self._pixels(crop)})[0]
         ids = [self.start]
+        logp: list[float] = []
         for _ in range(MAX_TOKENS):
             feed = {"input_ids": np.array([ids], np.int64), "encoder_hidden_states": hidden}
             if "encoder_attention_mask" in self.dec_inputs:
                 feed["encoder_attention_mask"] = np.ones(hidden.shape[:2], np.int64)
             logits = self.dec.run(None, feed)[0]
-            nxt = int(logits[0, -1].argmax())
-            if nxt == self.eos:
+            z = logits[0, -1].astype(np.float64)
+            nxt = int(z.argmax())
+            logp.append(float(z[nxt] - (z.max() + np.log(np.exp(z - z.max()).sum()))))
+            if nxt == self.eos or ids[-3:] == [nxt] * 3:     # end, or stuck repeating itself
                 break
             ids.append(nxt)
-        return self.tok.decode(ids[1:], skip_special_tokens=True).strip()
+        toks = [self.pieces[i] for i in ids[1:] if i not in self.special and i < len(self.pieces)]
+        text = "".join(toks).replace("\u2581", " ").strip()
+        conf = float(np.exp(np.mean(logp))) if logp else 0.0
+        return re.sub(r"\s+([,.!?;:'])", r"\1", text), conf      # "Ada ," -> "Ada,"
 
 
-@lru_cache(maxsize=1)
 def _trocr() -> TrOCR | None:
+    """A fresh reader each time (about 1 s to load).  Not kept between requests: it holds
+    ~160 MB, and on a 512 MB server that memory is needed for the next photo."""
     if not trocr_available():
         return None
     try:
@@ -173,15 +189,31 @@ def _trocr() -> TrOCR | None:
 
 
 def _prepare_line(rgb: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
-    """Crop a line onto clean white paper with dark ink, the way IAM lines look."""
+    """Crop a line onto clean white paper with dark ink, the way IAM lines look.
+
+    Leftover bits of ruled line (long, flat strokes) are dropped, and the crop is
+    tightened to the ink: the model squeezes every crop to 384x384, so empty margins
+    would shrink the writing."""
     x0, y0, x1, y1 = box
     crop = rgb[y0:y1, x0:x1]
-    m = ink_mask(crop)
-    out = np.full_like(crop, 255)
-    g = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
-    g = np.clip((g.astype(np.float32) - g[m].min(initial=0)) * 1.4, 0, 200).astype(np.uint8) if m.any() else g
-    out[m] = np.stack([g[m]] * 3, 1)
-    return out
+    m = ink_mask(crop).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    h = crop.shape[0]
+    flat = (st[:, cv2.CC_STAT_WIDTH] > 4 * st[:, cv2.CC_STAT_HEIGHT]) & (st[:, cv2.CC_STAT_HEIGHT] < 0.12 * h)
+    flat[0] = True
+    m = ~flat[lab] & (m > 0)
+    if not m.any():
+        return np.full((32, 32, 3), 255, np.uint8)
+    g = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lo = np.percentile(g[m], 5)
+    hi = max(np.median(g[~m]) if (~m).any() else 255.0, lo + 1)
+    val = np.clip((g - lo) / (hi - lo), 0, 1) * 150           # darkest ink -> black
+    out = np.full(crop.shape[:2], 255, np.uint8)
+    out[m] = val[m].astype(np.uint8)
+    ys, xs = np.where(m)
+    pad = max(6, int(0.15 * (ys.max() - ys.min() + 1)))
+    out = out[max(0, ys.min() - pad):ys.max() + pad + 1, max(0, xs.min() - pad):xs.max() + pad + 1]
+    return np.stack([out] * 3, -1)
 
 
 # --------------------------------------------------------------------------- words
@@ -224,6 +256,17 @@ def tidy(text: str) -> str:
     return " ".join(out)
 
 
+def _looks_like_words(text: str) -> bool:
+    """The model always outputs *something*; a box holding a bit of ruled line or torn
+    edge comes back as "# #", "000 000 ..." or "a b c d e f".  Keep a line only if it has
+    at least one real English word of three or more letters."""
+    words, _ = _vocab()
+    toks = [t.lower().strip("'") for t in re.findall(r"[A-Za-z']+", text)]
+    if len(toks) >= 4 and len(set(toks)) <= len(toks) // 2:        # "a b c d e f", "O. O. O."
+        return False
+    return any(len(t) >= 3 and (t in words or t in CONTRACTIONS.values()) for t in toks)
+
+
 def _rows(words: list[dict]) -> list[list[dict]]:
     """Group Tesseract's word boxes into lines (same height on the page), left to right."""
     rows: list[list[dict]] = []
@@ -241,32 +284,74 @@ def _rows(words: list[dict]) -> list[list[dict]]:
 
 # --------------------------------------------------------------------------- entry
 
+MIN_CONF = 0.75     # handwriting lines below this are left out (see read_line_conf)
+
+
+def _read_printed(img: Image.Image) -> list[dict]:
+    from .ocr import ocr_words
+    words = [w for w in ocr_words(img) if w["conf"] >= 30]
+    lines = []
+    for row in _rows(words):
+        raw = " ".join(w["text"] for w in row)
+        x0 = min(w["x"] for w in row); y0 = min(w["y"] for w in row)
+        x1 = max(w["x"] + w["w"] for w in row); y1 = max(w["y"] + w["h"] for w in row)
+        # Tesseract reads print well; its own guesses beat fuzzy dictionary matches
+        lines.append({"box": [x0, y0, x1, y1], "raw": raw, "text": raw, "conf": None})
+    return lines
+
+
+def _english(lines: list[dict]) -> float:
+    """Share of the words (3+ letters) that are real English words."""
+    words, _ = _vocab()
+    toks = [t.lower() for l in lines for t in re.findall(r"[A-Za-z]{3,}", l["text"])]
+    return sum(t in words for t in toks) / len(toks) if toks else 0.0
+
+
+def _is_print(lines: list[dict]) -> bool:
+    """Clearly printed English: Tesseract's reading is (almost) all real words."""
+    n = sum(len(re.findall(r"[A-Za-z]{3,}", l["text"])) for l in lines)
+    return n >= 5 and _english(lines) >= 0.9
+
+
 def read_page(img: Image.Image) -> dict:
-    """Text on a page image: ``{"text", "lines", "engine", "note"}``."""
-    rgb = np.asarray(img.convert("RGB"))
-    boxes = find_lines(rgb)
-    engine = _trocr()
+    """Text on a page image: ``{"text", "lines", "engine", "note", "unread"}``.
+
+    Printed text: Tesseract.  Otherwise the handwriting model, keeping only lines it is
+    confident about: on damaged writing it would otherwise produce fluent English that
+    isn't on the page."""
+    from .ocr import tesseract_available
     lines: list[dict] = []
-    if engine is not None:
-        for b in boxes:
-            raw = engine.read_line(_prepare_line(rgb, b))
-            if raw:
-                lines.append({"box": list(map(int, b)), "raw": raw, "text": tidy(raw)})
-        name = "handwriting (TrOCR)"
-    else:
-        from .ocr import ocr_words, tesseract_available
-        if not tesseract_available():
-            return {"text": "", "lines": [], "engine": None,
-                    "note": "No text reader is installed on the server. Type the text yourself."}
-        words = [w for w in ocr_words(img) if w["conf"] >= 30]
-        for row in _rows(words):
-            raw = " ".join(w["text"] for w in row)
-            x0 = min(w["x"] for w in row); y0 = min(w["y"] for w in row)
-            x1 = max(w["x"] + w["w"] for w in row); y1 = max(w["y"] + w["h"] for w in row)
-            # Tesseract reads print well; its own guesses beat fuzzy dictionary matches
-            lines.append({"box": [x0, y0, x1, y1], "raw": raw, "text": raw})
+    unread = 0
+    name = None
+    if tesseract_available():
+        lines = _read_printed(img)
         name = "printed text (Tesseract)"
+    engine = _trocr()
+    if engine is not None and not _is_print(lines):
+        rgb = np.asarray(img.convert("RGB"))
+        printed, printed_name = lines, name
+        lines, name = [], "handwriting (TrOCR)"
+        for b in find_lines(rgb):
+            raw, conf = engine.read_line_conf(_prepare_line(rgb, b))
+            if not raw or not _looks_like_words(raw):
+                continue                                  # a bit of ruled line or torn edge
+            if conf < MIN_CONF:
+                unread += 1
+                continue
+            lines.append({"box": list(map(int, b)), "raw": raw, "text": tidy(raw), "conf": round(conf, 3)})
+        n_printed = sum(len(re.findall(r"[A-Za-z]{3,}", l["text"])) for l in printed)
+        if n_printed >= 3 and _english(printed) >= 0.6 and _english(printed) > _english(lines):  # print
+            lines, name, unread = printed, printed_name, 0
+    if name is None:
+        return {"text": "", "lines": [], "engine": None, "unread": 0,
+                "note": "No text reader is installed on the server. Type the text yourself."}
     text = "\n".join(l["text"] for l in lines)
-    return {"text": text, "lines": lines, "engine": name,
-            "note": "Read automatically. Check it: writing that was torn off or hidden under another "
-                    "piece can't be read, so fix or fill in any words before drawing the new page."}
+    if not lines:
+        note = ("Couldn't read this page reliably: the writing is too damaged, torn or hidden by "
+                "overlapping pieces. Type the text yourself to write a new page.")
+    else:
+        note = ("Read automatically. Check it: writing that was torn off or hidden under another "
+                "piece can't be read, so fix or fill in any words before drawing the new page.")
+        if unread:
+            note += f" {unread} more line(s) were too unclear to read and were left out."
+    return {"text": text, "lines": lines, "engine": name, "note": note, "unread": unread}

@@ -595,8 +595,17 @@ variations. It never imitates a particular person's handwriting.
 * **Handwriting** needs a handwriting model. `python -m reassemble.cli fetch-trocr`
   downloads TrOCR-small-handwritten as quantised ONNX (~60 MB, MIT licence) into
   `models/trocr/`. It runs on the CPU with ONNX Runtime, with no PyTorch, and is used
-  automatically once present. *Not yet enabled on the Render deploy: its memory use on the
-  512 MB plan still has to be measured.*
+  automatically once present (the Docker image downloads it at build time). It is loaded
+  only while reading and freed afterwards; the whole flow (photo, solve, restored page, read)
+  peaks at about 380 MB, within Render's 512 MB.
+* **No made-up text.** The model always produces fluent English, even from a smudge. Each
+  line's confidence (geometric mean of its token probabilities) decides whether it is used:
+  on clean handwriting lines score 0.87 to 1.0, while on the torn test photo every line
+  scored 0.71 or less, with invented readings like "a few months" and "Perhaps". Lines under
+  0.75 are left out, and the note says how many. For that photo the app says it couldn't
+  read the page reliably and asks for the text, instead of guessing.
+* Reading check: the rewritten sentence "Dogs are gentle species aren't they" is read back
+  exactly; a five-line handwritten letter is read back with one slip ("forms" -> "for his").
 * **Limit:** nothing can read ink that isn't on the page. Writing hidden under another piece
   in the photo, or torn away, is gone. On the overlapping-strips test photo, "they" and half
   of "are" are hidden and "aren't" is split across two pieces. So the box is a draft for a

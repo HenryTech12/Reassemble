@@ -520,7 +520,8 @@ def read_text(job_id: str, doc: int = 0) -> dict:
     if cache.exists():
         return _json.loads(cache.read_text())
     page = render_png(job_id, doc, view="page")          # cached PNG of the restored page
-    with RENDER_SLOT:
+    # the handwriting model needs ~160 MB while it runs: never alongside a photo job
+    with SOLVE_SLOT, RENDER_SLOT:
         out = read_page(Image.open(io.BytesIO(page.body)))
     try:
         cache.write_text(_json.dumps(out))

@@ -18,6 +18,10 @@ COPY api ./api
 COPY models ./models
 COPY assets ./assets
 RUN pip install --no-cache-dir -e . && python -m reassemble.cli synth --out samples
+# Handwriting reader (TrOCR-small, quantised ONNX, ~60 MB; ~160 MB RAM only while reading).
+# If the download fails the app still works: Tesseract reads print, and the person types
+# handwriting into the Rewrite box.
+RUN python -m reassemble.cli fetch-trocr || echo "handwriting reader not downloaded"
 ENV PORT=8000
 EXPOSE 8000
 # Hosting platforms (Render, Railway, ...) tell the app which port to use via $PORT.
